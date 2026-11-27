@@ -42,8 +42,10 @@ namespace GEXMaestroBridgeService;
 /// <param name="systemInventory">a function that returns the current system inventory</param>
 /// <param name="definitions">holds Maestro device definitions</param>
 public sealed class CommandRouter(IMaestroBackend backend, int maxDevices,
-    Func<IReadOnlyList<object>> systemInventory, DefinitionCatalog? definitions = null)
+    Func<IReadOnlyList<object>> systemInventory, DefinitionCatalog? definitions = null,
+    Func<(double X, double Y)?>? readGaze = null)
 {
+    public const string GazeCommand = "/maestro_tobii_gaze";
     private readonly DefinitionCatalog _definitions = definitions ?? new(backend, maxDevices);
     private sealed record Cached(string Fingerprint, long Created, OscMessage[] Replies);
     private readonly Dictionary<(string Sender, int Id), Cached> _cache = new();
@@ -53,6 +55,14 @@ public sealed class CommandRouter(IMaestroBackend backend, int maxDevices,
 
     public IReadOnlyList<OscMessage> Handle(OscMessage command, string sender)
     {
+        // A gaze query reads the latest sample even when a client retries its request ID.
+        if (command.Address == GazeCommand)
+        {
+            if (command.Arguments is not [int requestId] || requestId < 0)
+                return [Error(-1, command.Address, "bad_arguments", "Expected one nonnegative OSC int32 request ID")];
+            var gaze = readGaze?.Invoke();
+            return [new("/maestro_tobii_gaze_result", requestId, gaze.HasValue, gaze?.X ?? 0.0, gaze?.Y ?? 0.0)];
+        }
         if (Environment.UserInteractive)
             Console.WriteLine($"[{DateTime.Now:HH:mm:ss.fff}] Received command from {sender}: {command.Address} ({command.Arguments.Length} args) [{FormatArguments(command.Arguments)}]");
         if (command.Address.StartsWith("/maestro_axis/", StringComparison.Ordinal) ||

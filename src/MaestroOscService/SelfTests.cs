@@ -59,6 +59,15 @@ public static class SelfTests
         byte[] nested = encoded; for (int i = 0; i < 10; i++) nested = Bundle(nested); Reject(nested, "nesting limit");
         using var backend = new MockBackend();
         var router = new CommandRouter(backend, 1, () => []);
+        (double X, double Y)? gaze = (960, 540);
+        var gazeRouter = new CommandRouter(backend, 1, () => [], readGaze: () => gaze);
+        var gazeRequest = new OscMessage(CommandRouter.GazeCommand, 42);
+        var gazeReply = gazeRouter.Handle(gazeRequest, "client").Single();
+        Check(gazeReply.Address == "/maestro_tobii_gaze_result" &&
+            gazeReply.Arguments.SequenceEqual(new object[] { 42, true, 960.0, 540.0 }), "gaze returns screen coordinates");
+        gaze = null;
+        Check(gazeRouter.Handle(gazeRequest, "client").Single().Arguments.SequenceEqual(new object[] { 42, false, 0.0, 0.0 }),
+            "repeated gaze request reports lost tracking without replaying the last sample");
         int id = 0;
         OscMessage Call(string address, params object?[] args) => router.Handle(new(address, new object?[] { ++id }.Concat(args).ToArray()), "client").Single();
         IReadOnlyList<OscMessage> ControlReplies(string address, params object?[] args) => router.Handle(new(address, args), "client");

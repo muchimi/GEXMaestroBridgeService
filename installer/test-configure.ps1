@@ -41,6 +41,9 @@ try {
     Assert-True ($testState.StartedService -eq 'GEXMaestroBridgeService') 'Start the newly installed service.'
     $settings = Get-Content -LiteralPath (Join-Path $stage 'appsettings.json') -Raw | ConvertFrom-Json
     Assert-True ($settings.Osc.ListenAddress -eq '127.0.0.1') 'Bind local mode to loopback.'
+    Assert-True ($settings.Osc.ReplyAddress -eq '127.0.0.1') 'Send local replies to loopback.'
+    Assert-True ($settings.Osc.ReceivePort -eq 8010 -and $settings.Osc.SendPort -eq 8011) 'Use the default OSC ports for local setup.'
+    Assert-True (-not $testState.Firewall) 'Local setup must not create an inbound firewall rule.'
     Assert-True ($settings.Osc.MaxDevices -eq 256) 'Enable full capacity for a new installation.'
     $settings.Osc.MaxDevices = 16
     $settings | ConvertTo-Json -Depth 20 | Set-Content (Join-Path $stage 'appsettings.json') -Encoding UTF8
@@ -55,9 +58,11 @@ try {
     Assert-True (-not $testState.CreatedService -and -not $testState.StartedService) 'Console mode must not create or start a service.'
 
     $testState.ExistingService = [pscustomobject]@{Status='Stopped'}
-    & $configure -InstallDir $stage -Remote true -GremlinHost 192.0.2.10 -FirewallScope host
+    & $configure -InstallDir $stage -ListenPort 9010 -SendPort 9011 -Remote true -GremlinHost 192.0.2.10 -FirewallScope host
     Assert-True ($testState.ServiceChange.PathName -eq ('"' + $exe + '"')) 'Update an existing service to the packaged executable.'
-    Assert-True ($testState.Firewall.Remote -eq '192.0.2.10' -and $testState.Firewall.Port -eq 8010) 'Limit remote mode firewall access to the selected host and port.'
+    Assert-True ($testState.Firewall.Remote -eq '192.0.2.10' -and $testState.Firewall.Port -eq 9010) 'Limit remote mode firewall access to the selected host and port.'
+    $settings = Get-Content -LiteralPath (Join-Path $stage 'appsettings.json') -Raw | ConvertFrom-Json
+    Assert-True ($settings.Osc.ReceivePort -eq 9010 -and $settings.Osc.SendPort -eq 9011) 'Apply the custom OSC ports.'
     & $configure -InstallDir $stage -Mode console
     Assert-True ($testState.DeletedService -eq 'GEXMaestroBridgeService') 'Remove the canonical service when switching to console mode.'
 } finally {

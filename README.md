@@ -273,6 +273,7 @@ Management requests use a nonnegative OSC int32 `requestId` first. This is separ
 | `/maestro_delete` | requestId, deviceId | Remove active hardware and saved definition; `/maestro_ok` |
 | `/maestro_capabilities` | requestId, deviceId | `/maestro_capabilities_result` requestId, deviceId, JSON |
 | `/maestro_state` | requestId, deviceId | `/maestro_state_result` requestId, deviceId, JSON |
+| `/maestro_tobii_gaze` | requestId | `/maestro_tobii_gaze_result` requestId, valid, x, y |
 | `/maestro_reset` | requestId, deviceId | All controls neutral; `/maestro_ok` requestId, command address |
 
 `create_custom` accepts 0..128 buttons, 0..8 axes, and 0..4 hats, with at least one control. To get the maximum layout:

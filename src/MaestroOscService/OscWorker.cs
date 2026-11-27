@@ -44,6 +44,8 @@ public sealed class OscOptions
     public bool InstallDriverOnStart { get; set; } = true;
     public bool Mock { get; set; }
     public string DefinitionsPath { get; set; } = "";
+    public bool TobiiGazeEnabled { get; set; }
+    public string TobiiSdkDirectory { get; set; } = "";
     public void Validate()
     {
         if (ListenAddress.Length == 0)
@@ -91,7 +93,11 @@ public sealed class OscWorker(IMaestroBackend backend, OscOptions options, ILogg
         backend.Initialize(options.InstallDriverOnStart);
         var catalog = new DefinitionCatalog(backend, options.MaxDevices, definitionsPath);
         catalog.Restore();
-        var router = new CommandRouter(backend, options.MaxDevices, SystemDevices.Enumerate, catalog);
+        using var gaze = options.TobiiGazeEnabled ? TobiiGaze.Open(options.TobiiSdkDirectory, logger) : null;
+        var router = new CommandRouter(backend, options.MaxDevices, SystemDevices.Enumerate, catalog, () => gaze?.Read());
+        var localAddresses = System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces()
+            .SelectMany(adapter => adapter.GetIPProperties().UnicastAddresses)
+            .Select(address => address.Address).ToHashSet();
         var stopRecipients = new HashSet<string>(StringComparer.Ordinal);
         var startRecipients = new HashSet<string>(StringComparer.Ordinal);
         if (options.ReplyAddress.Length > 0)
@@ -114,10 +120,6 @@ public sealed class OscWorker(IMaestroBackend backend, OscOptions options, ILogg
                // send the start message to recipients when the service starts or when the console app starts, after the port is setup
                 var destination = new IPEndPoint(options.ReplyAddress.Length == 0 ? datagram.RemoteEndPoint.Address
                     : IPAddress.Parse(options.ReplyAddress), options.SendPort);
-                string destinationKey = destination.ToString();
-                stopRecipients.Add(destinationKey);
-                if (startRecipients.Add(destinationKey))
-                    await Reply(new OscMessage("/maestro_start"), destination, sender, stoppingToken);
                 IReadOnlyList<OscMessage> commands;
                 try { commands = OscCodec.Decode(datagram.Buffer); }
                 catch (Exception ex) when (ex is FormatException or ArgumentException or OverflowException)
@@ -125,11 +127,26 @@ public sealed class OscWorker(IMaestroBackend backend, OscOptions options, ILogg
                     await Reply(CommandRouter.Error(-1, "/maestro_packet", "bad_packet", ex.Message), destination, sender, stoppingToken);
                     continue;
                 }
+                if (commands.Any(command => command.Address != CommandRouter.GazeCommand))
+                {
+                    string destinationKey = destination.ToString();
+                    stopRecipients.Add(destinationKey);
+                    if (startRecipients.Add(destinationKey))
+                        await Reply(new OscMessage("/maestro_start"), destination, sender, stoppingToken);
+                }
                 // Decode the entire packet before dispatching. Malformed bundles have no side effects.
                 // Keep SDK operations serialized so independent button/axis updates cannot overwrite one another.
                 foreach (var command in commands)
                 {
                     if (stoppingToken.IsCancellationRequested) break;
+                    if (command.Address == CommandRouter.GazeCommand)
+                    {
+                        var source = datagram.RemoteEndPoint;
+                        if (IPAddress.IsLoopback(source.Address) || localAddresses.Contains(source.Address))
+                            foreach (var reply in router.Handle(command, source.ToString()))
+                                await Reply(reply, source, receiver, stoppingToken);
+                        continue;
+                    }
                     foreach (var reply in router.Handle(command, datagram.RemoteEndPoint.ToString()))
                         await Reply(reply, destination, sender, stoppingToken);
                 }

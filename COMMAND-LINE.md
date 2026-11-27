@@ -426,7 +426,19 @@ GEXMaestroBridgeService.exe /port 8010 /output-port 8011 ^
 
 Configure GremlinEx to send to the bridge computer's LAN IPv4 address on UDP 8010 and listen on UDP 8011. Allow inbound UDP 8010 for the bridge in the bridge computer's firewall, and inbound replies on UDP 8011 on the GremlinEx computer. Launching the executable does not create firewall rules. Use the installer's remote-host and firewall options to configure these on the bridge computer.
 
-Replies target the configured output port regardless of the request's source port. The reply socket uses an ephemeral source port. Only one application should listen on a given local IP and reply port.
+Standard bridge replies target the configured output port regardless of the request's source port. The reply socket uses an ephemeral source port. Only one application should listen on a given local IP and reply port.
+
+### Tobii eye gaze
+
+Run the same bridge executable in your signed-in Windows desktop session with `--Osc:TobiiGazeEnabled true`. If the Windows service is already using the required port, stop it before starting the interactive instance or select a different port. The bridge loads `Tobii.Interaction.Net.dll` from the installed Tobii EyeX directory. Use `--Osc:TobiiSdkDirectory <path>` if your installation is elsewhere.
+
+For a local-only setup, run:
+
+```powershell
+.\GEXMaestroBridgeService.exe --Osc:ListenAddress 127.0.0.1 --Osc:TobiiGazeEnabled true
+```
+
+`/maestro_tobii_gaze` accepts an OSC int32 request ID. For local senders, the bridge replies from its receive socket to the request's source port with `/maestro_tobii_gaze_result`, carrying the request ID, a validity flag, and two doubles in screen pixels. Gaze samples are held in memory for interactive use.
 
 ### Environment variables
 

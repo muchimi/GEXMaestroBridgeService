@@ -109,7 +109,11 @@ To publish an already built setup:
 
 See the [bridge command-line guide](../COMMAND-LINE.md) for running the installed executable, setting OSC ports and addresses, managing the service, and using mock mode.
 
-Setup defaults to `C:\GremlinEx\GEXMaestroBridge` and offers service/console mode, OSC ports, local/remote GremlinEx, and firewall scope. Service mode runs as LocalSystem; driver and service operations require elevation. Existing `appsettings.json` is preserved. Default GEX 1-4 device creation remains unimplemented. Windows service, driver, controller and upgrade behavior still require manual validation before release; compilation alone does not validate those operations.
+Setup defaults to `C:\GremlinEx\GEXMaestroBridge`. **Local setup** runs the bridge as a Windows service on `127.0.0.1`, receives OSC on UDP port `8010`, and sends replies on UDP port `8011`. It creates no inbound firewall rule.
+
+Choose **Custom setup** to change the ports, run in console mode, or connect to GremlinEx on another computer. The remote option enables the GremlinEx IPv4 address and firewall controls. In-place upgrades keep the existing configuration and skip the setup type and network pages.
+
+Service mode runs as LocalSystem. Driver and service operations require elevation. Default GEX 1-4 device creation remains unimplemented. Windows service, driver, controller, and upgrade behavior still require manual validation before release.
 
 All files from `licenses\GPL-3.0.txt`, `HIDMaestro-MIT.txt`, `THIRD-PARTY-NOTICES.txt`, and `README.md` are included under the installed `licenses` folder. The bridge GPL license is also displayed by setup.
 

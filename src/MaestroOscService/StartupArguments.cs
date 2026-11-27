@@ -72,6 +72,8 @@ public sealed record StartupArguments(int? ReceivePort, int? OutputPort, bool Mo
           --Osc:ReceiveBufferBytes <number>   Buffer, 65536..16777216 (default 1048576).
           --Osc:InstallDriverOnStart <bool>   Request driver installation (default true).
           --Osc:Mock <bool>                   Select mock backend (default false).
+          --Osc:TobiiGazeEnabled <bool>       Read gaze in the signed-in desktop session (default false).
+          --Osc:TobiiSdkDirectory <path>      Override the installed Tobii EyeX directory.
           --Logging:LogLevel:Default <level>  Default application log level.
           --Logging:LogLevel:Microsoft.Hosting.Lifetime <level>
           --Logging:EventLog:LogLevel:Default <level>

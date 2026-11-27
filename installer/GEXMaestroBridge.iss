@@ -31,29 +31,38 @@ DisableProgramGroupPage=yes
 CloseApplications=yes
 RestartApplications=no
 [Files]
-Source: "{#PayloadDir}\*"; DestDir: "{app}"; Excludes: "appsettings.json"; Flags: recursesubdirs createallsubdirs ignoreversion
-Source: "{#PayloadDir}\appsettings.json"; DestDir: "{app}"; Flags: onlyifdoesntexist
+Source: "upgrade.ps1"; Flags: dontcopy
+Source: "{#PayloadDir}\*"; DestDir: "{app}"; Excludes: "appsettings.json,devices.json,devices.mock.json"; Flags: recursesubdirs createallsubdirs ignoreversion
+Source: "{#PayloadDir}\appsettings.json"; DestDir: "{app}"; Flags: onlyifdoesntexist uninsneveruninstall
 Source: "configure.ps1"; DestDir: "{app}\installer"; Flags: ignoreversion
 Source: "configure.cmd"; DestDir: "{app}\installer"; Flags: ignoreversion
 Source: "upgrade.ps1"; DestDir: "{app}\installer"; Flags: ignoreversion
 Source: "upgrade.cmd"; DestDir: "{app}\installer"; Flags: ignoreversion
-Source: "upgrade.ps1"; Flags: dontcopy
 [Icons]
 Name: "{autoprograms}\GEX Maestro Bridge Console"; Filename: "{app}\GEXMaestroBridgeService.exe"; Check: IsConsole
 Name: "{autoprograms}\Uninstall GEX Maestro Bridge"; Filename: "{uninstallexe}"
 [Code]
 var
+  SetupPage: TInputOptionWizardPage;
   NetworkPage, WarningPage: TWizardPage;
   ListenPort, SendPort, HostIP: TNewEdit;
   RemoteBox, ServiceBox, FirewallBox, AnyBox: TNewCheckBox;
   WarningText: TNewStaticText;
-  UpgradePending: Boolean;
   UpgradePrepared: Boolean;
-  ExistingService: Boolean;
+  PreserveSettingsOnUninstall: Boolean;
+  UninstallSettings: AnsiString;
+
+function UsingCustomSetup: Boolean;
+begin
+  Result := SetupPage.SelectedValueIndex = 1;
+end;
 
 function IsConsole: Boolean;
 begin
-  Result := not ServiceBox.Checked;
+  if UpgradePrepared then
+    Result := not RegKeyExists(HKLM, 'SYSTEM\CurrentControlSet\Services\GEXMaestroBridgeService')
+  else
+    Result := UsingCustomSetup and not ServiceBox.Checked;
 end;
 
 function ValidPort(S: String): Boolean;
@@ -61,7 +70,7 @@ var
   N: Integer;
 begin
   // StrToIntDef returns -1 if the string is invalid or letters are passed
-  N := StrToIntDef(S, -1);
+  N := StrToIntDef(Trim(S), -1);
 
   // Now safely evaluate the network port boundaries
   Result := (N >= 1) and (N <= 65535);
@@ -69,7 +78,32 @@ end;
 
 
 
-function TargetExePath: String; forward;
+function ShouldSkipPage(PageID: Integer): Boolean;
+var Upgrading: Boolean;
+begin
+  Result := False;
+  if (PageID = SetupPage.ID) or (PageID = NetworkPage.ID) then begin
+    Upgrading := FileExists(AddBackslash(WizardDirValue) + 'GEXMaestroBridgeService.exe');
+    Result := Upgrading or ((PageID = NetworkPage.ID) and not UsingCustomSetup);
+  end;
+end;
+
+procedure UpdateRemoteControls(Sender: TObject);
+begin
+  HostIP.Enabled := RemoteBox.Checked;
+  FirewallBox.Enabled := RemoteBox.Checked;
+  AnyBox.Enabled := RemoteBox.Checked and FirewallBox.Checked;
+end;
+
+procedure AddNetworkLabel(Caption: String; X, Y: Integer);
+var LabelControl: TNewStaticText;
+begin
+  LabelControl := TNewStaticText.Create(NetworkPage);
+  LabelControl.Parent := NetworkPage.Surface;
+  LabelControl.Caption := Caption;
+  LabelControl.Left := ScaleX(X);
+  LabelControl.Top := ScaleY(Y);
+end;
 
 procedure InitializeWizard;
 begin
@@ -79,40 +113,49 @@ begin
   WarningText.SetBounds(0, 8, WarningPage.SurfaceWidth, 180);
   WarningText.AutoSize := False;
   WarningText.WordWrap := True;
-  WarningText.Caption := 'Administrator rights are required to install HIDMaestro driver components, register a Windows Service, and change Windows Firewall rules.' + #13#10#13#10 + 'Console mode does not register a service, but driver and virtual-device operations still requirea elevation.' + #13#10#13#10 + 'Service mode runs as LocalSystem. HIDMaestro is a third-party open-source dependency. Cancel if you do not approve these changes.';
-  NetworkPage := CreateCustomPage(WarningPage.ID, 'Operating mode and OSC network', 'Choose ports, remote host, and firewall access');
+  WarningText.Caption := 'Administrator rights are required to install HIDMaestro driver components, register a Windows Service, and change Windows Firewall rules.' + #13#10#13#10 + 'Service mode runs as LocalSystem. HIDMaestro is a third-party open-source dependency.';
+  SetupPage := CreateInputOptionPage(wpSelectDir, 'Setup type', 'Choose how to configure the bridge',
+    'Use the local setup when GremlinEx and the bridge run on the same computer.', True, False);
+  SetupPage.Add('&Local setup (recommended)');
+  SetupPage.Add('&Custom setup');
+  SetupPage.SelectedValueIndex := 0;
+  NetworkPage := CreateCustomPage(SetupPage.ID, 'Custom setup', 'Choose the operating mode, OSC ports, and firewall access');
   ServiceBox := TNewCheckBox.Create(NetworkPage);
   ServiceBox.Parent := NetworkPage.Surface;
-  ServiceBox.SetBounds(0, 0, 380, 22);
-  ServiceBox.Caption := 'Install as Windows Service (otherwise console)';
-  ExistingService := RegKeyExists(HKLM, 'SYSTEM\CurrentControlSet\Services\GEXMaestroBridgeService');
-  ServiceBox.Checked := ExistingService or not FileExists(TargetExePath());
-  ServiceBox.Enabled := not FileExists(TargetExePath());
-  RemoteBox := TNewCheckBox.Create(NetworkPage);
-  RemoteBox.Parent := NetworkPage.Surface;
-  RemoteBox.SetBounds(0, 26, 380, 22);
-  RemoteBox.Caption := 'GremlinEx runs on another computer';
+  ServiceBox.SetBounds(0, 0, NetworkPage.SurfaceWidth, ScaleY(22));
+  ServiceBox.Caption := 'Run as a Windows service (clear for console mode)';
+  ServiceBox.Checked := True;
+  AddNetworkLabel('OSC receive port', 0, 30);
   ListenPort := TNewEdit.Create(NetworkPage);
   ListenPort.Parent := NetworkPage.Surface;
-  ListenPort.SetBounds(0, 60, 90, 23);
+  ListenPort.SetBounds(0, ScaleY(48), ScaleX(90), ScaleY(23));
   ListenPort.Text := '8010';
+  AddNetworkLabel('OSC reply port', 135, 30);
   SendPort := TNewEdit.Create(NetworkPage);
   SendPort.Parent := NetworkPage.Surface;
-  SendPort.SetBounds(110, 60, 90, 23);
+  SendPort.SetBounds(ScaleX(135), ScaleY(48), ScaleX(90), ScaleY(23));
   SendPort.Text := '8011';
+  RemoteBox := TNewCheckBox.Create(NetworkPage);
+  RemoteBox.Parent := NetworkPage.Surface;
+  RemoteBox.SetBounds(0, ScaleY(82), NetworkPage.SurfaceWidth, ScaleY(22));
+  RemoteBox.Caption := 'GremlinEx runs on another computer';
+  AddNetworkLabel('GremlinEx IPv4 address', 0, 112);
   HostIP := TNewEdit.Create(NetworkPage);
   HostIP.Parent := NetworkPage.Surface;
-  HostIP.SetBounds(0, 92, 260, 23);
+  HostIP.SetBounds(ScaleX(135), ScaleY(108), ScaleX(135), ScaleY(23));
   HostIP.Text := '127.0.0.1';
   FirewallBox := TNewCheckBox.Create(NetworkPage);
   FirewallBox.Parent := NetworkPage.Surface;
-  FirewallBox.SetBounds(0, 125, 380, 22);
-  FirewallBox.Caption := 'Create inbound UDP firewall rule (remote only)';
+  FirewallBox.SetBounds(0, ScaleY(135), NetworkPage.SurfaceWidth, ScaleY(22));
+  FirewallBox.Caption := 'Create inbound UDP firewall rule';
   FirewallBox.Checked := True;
   AnyBox := TNewCheckBox.Create(NetworkPage);
   AnyBox.Parent := NetworkPage.Surface;
-  AnyBox.SetBounds(0, 152, 380, 22);
-  AnyBox.Caption := 'Allow ANY remote IP (less secure)';
+  AnyBox.SetBounds(0, ScaleY(159), NetworkPage.SurfaceWidth, ScaleY(22));
+  AnyBox.Caption := 'Allow connections from any remote IP in Windows Firewall';
+  RemoteBox.OnClick := @UpdateRemoteControls;
+  FirewallBox.OnClick := @UpdateRemoteControls;
+  UpdateRemoteControls(nil);
 end;
 
 function NextButtonClick(CurPageID: Integer): Boolean;
@@ -135,11 +178,6 @@ begin
   Result := '"' + S + '"';
 end;
 
-function TargetExePath: String;
-begin
-  Result := AddBackslash(WizardDirValue) + 'GEXMaestroBridgeService.exe';
-end;
-
 function RunUpgrade(Action: String; var FailureText: String): Boolean;
 var Params, CmdArgs, LogPath: String; OutputText: AnsiString; ResultCode: Integer;
 begin
@@ -160,41 +198,41 @@ begin
   end;
 end;
 
-procedure CurInstallProgressChanged(CurProgress, MaxProgress: Integer);
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var UpgradeError: String;
 begin
+  Result := '';
+  if UpgradePrepared or not FileExists(ExpandConstant('{app}\GEXMaestroBridgeService.exe')) then
+    exit;
+  ExtractTemporaryFile('upgrade.ps1');
+  if RunUpgrade('prepare', UpgradeError) then
+    UpgradePrepared := True
+  else
+    Result := 'Could not prepare the existing bridge for upgrade.' + #13#10 + UpgradeError;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
-var Params, Mode, Remote, Scope, UpgradeError: String; ResultCode: Integer;
+var Params, Mode, Scope, UpgradeError: String; ResultCode: Integer;
 begin
-  if CurStep = ssInstall then begin
-    ExtractTemporaryFile('upgrade.ps1');
-    UpgradePending := FileExists(ExpandConstant('{app}\GEXMaestroBridgeService.exe'));
-    if UpgradePending then begin
-      if not RunUpgrade('prepare', UpgradeError) then
-        RaiseException('Could not prepare the existing bridge for upgrade.' + #13#10 + UpgradeError);
-      UpgradePrepared := True;
-    end;
-  end;
   if CurStep = ssPostInstall then begin
-    if UpgradePending then begin
-      if ExistingService then begin
-        if not Exec('sc.exe', 'start GEXMaestroBridgeService', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
-          RaiseException('Could not restart upgraded bridge service.');
-      end;
-      if not RunUpgrade('complete', UpgradeError) then RaiseException('Upgrade cleanup failed.' + #13#10 + UpgradeError);
+    if UpgradePrepared then begin
+      if not RunUpgrade('complete', UpgradeError) then RaiseException('Could not complete the bridge upgrade.' + #13#10 + UpgradeError);
       UpgradePrepared := False;
       exit;
     end;
-    if ServiceBox.Checked then Mode := 'service' else Mode := 'console';
-    if RemoteBox.Checked then Remote := 'true' else Remote := 'false';
-    if not RemoteBox.Checked or not FirewallBox.Checked then Scope := 'none'
-    else if AnyBox.Checked then Scope := 'any' else Scope := 'host';
     Params := '-NoProfile -ExecutionPolicy Bypass -File ' + PsQuote(ExpandConstant('{app}\installer\configure.ps1')) +
-      ' -InstallDir ' + PsQuote(ExpandConstant('{app}')) + ' -Mode ' + Mode +
-      ' -ListenPort ' + ListenPort.Text + ' -SendPort ' + SendPort.Text +
-      ' -Remote ' + Remote + ' -GremlinHost ' + PsQuote(HostIP.Text) +
-      ' -FirewallScope ' + Scope;
+      ' -InstallDir ' + PsQuote(ExpandConstant('{app}'));
+    if UsingCustomSetup then begin
+      if ServiceBox.Checked then Mode := 'service' else Mode := 'console';
+      Params := Params + ' -Mode ' + Mode +
+        ' -ListenPort ' + IntToStr(StrToInt(Trim(ListenPort.Text))) +
+        ' -SendPort ' + IntToStr(StrToInt(Trim(SendPort.Text)));
+      if RemoteBox.Checked then begin
+        if not FirewallBox.Checked then Scope := 'none'
+        else if AnyBox.Checked then Scope := 'any' else Scope := 'host';
+        Params := Params + ' -Remote true -GremlinHost ' + PsQuote(Trim(HostIP.Text)) + ' -FirewallScope ' + Scope;
+      end;
+    end;
     if not Exec('powershell.exe', Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
       RaiseException('Bridge configuration failed. Exit code: ' + IntToStr(ResultCode));
   end;
@@ -203,15 +241,24 @@ end;
 procedure DeinitializeSetup();
 var UpgradeError: String;
 begin
-  if UpgradePrepared then RunUpgrade('rollback', UpgradeError);
+  if UpgradePrepared and not RunUpgrade('rollback', UpgradeError) then
+    Log('Bridge upgrade rollback failed: ' + UpgradeError);
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
-var R: Integer;
+var R: Integer; SettingsPath: String;
 begin
+  if (CurUninstallStep <> usUninstall) and (CurUninstallStep <> usPostUninstall) then exit;
+  SettingsPath := ExpandConstant('{app}\appsettings.json');
   if CurUninstallStep = usUninstall then begin
+    // Older setup logs may still list the settings file for removal.
+    PreserveSettingsOnUninstall := LoadStringFromFile(SettingsPath, UninstallSettings);
     Exec('sc.exe', 'stop GEXMaestroBridgeService', '', SW_HIDE, ewWaitUntilTerminated, R);
     Exec('sc.exe', 'delete GEXMaestroBridgeService', '', SW_HIDE, ewWaitUntilTerminated, R);
     Exec('powershell.exe', '-NoProfile -Command "Get-NetFirewallRule -Name ''GEXMaestroBridge-OSC'' -ErrorAction SilentlyContinue | Remove-NetFirewallRule"', '', SW_HIDE, ewWaitUntilTerminated, R);
+  end else if (CurUninstallStep = usPostUninstall) and PreserveSettingsOnUninstall and not FileExists(SettingsPath) then begin
+    if not ForceDirectories(ExtractFileDir(SettingsPath)) or
+      not SaveStringToFile(SettingsPath, UninstallSettings, False) then
+      Log('Unable to keep Bridge settings at ' + SettingsPath);
   end;
 end;
