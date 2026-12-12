@@ -10,6 +10,8 @@ $stateFile=Join-Path $stateDir 'state.json'
 $definitionsDir=Join-Path $env:ProgramData 'MaestroOscService'
 $definitionsBackup=Join-Path $stateDir 'definitions'
 $catalogs=@('devices.json','devices.mock.json')
+# The bridge host allows up to 180 seconds to shut down.
+$stopTimeout=[TimeSpan]::FromSeconds(195)
 
 function BackupDefinitions {
  New-Item -ItemType Directory -Path $definitionsBackup -Force | Out-Null
@@ -36,27 +38,51 @@ function RestoreMissingDefinitions {
 }
 
 function StopBridge($svc, [string]$directory) {
- if($svc -and $svc.Status -ne 'Stopped') {
+ $elapsed=[Diagnostics.Stopwatch]::StartNew()
+ $serviceStopping=$svc -and $svc.Status -ne 'Stopped'
+ if($serviceStopping) {
   try {
+   if($svc.Status -eq 'StartPending') {
+    $svc.WaitForStatus('Running',($stopTimeout - $elapsed.Elapsed))
+   }
    if($svc.Status -ne 'StopPending') {
     Stop-Service -InputObject $svc -NoWait -ErrorAction Stop
    }
-   $svc.WaitForStatus('Stopped',[TimeSpan]::FromSeconds(60))
+   $svc.WaitForStatus('Stopped',($stopTimeout - $elapsed.Elapsed))
   } catch {
    throw "Could not stop the GEX Maestro Bridge service. $($_.Exception.Message)"
   }
  }
+
  $exe=Join-Path $directory 'GEXMaestroBridgeService.exe'
- $processes=@(Get-CimInstance Win32_Process -Filter "Name = 'GEXMaestroBridgeService.exe'" | Where-Object { $_.ExecutablePath -eq $exe })
- if($processes.Count) { throw 'The bridge executable is still running. Close any bridge console instance in the installation folder and try again.' }
+ # The service can report Stopped before its process releases the installed files.
+ while($true) {
+  $processes=@(Get-CimInstance Win32_Process -Filter "Name = 'GEXMaestroBridgeService.exe'" | Where-Object { $_.ExecutablePath -eq $exe })
+  if(-not $processes.Count) { return }
+  if(-not $serviceStopping -or $elapsed.Elapsed -ge $stopTimeout) { break }
+  Start-Sleep -Milliseconds 250
+ }
+ throw "The bridge executable is still running at '$exe'. Close any bridge console instance in the installation folder and try again."
 }
 function StartBridge {
  $svc=Get-Service $service -ErrorAction Stop
  if($svc.Status -eq 'StopPending') {
-  $svc.WaitForStatus('Stopped',[TimeSpan]::FromSeconds(60))
+  $svc.WaitForStatus('Stopped',$stopTimeout)
  }
  if($svc.Status -eq 'Stopped') { Start-Service $service }
  $svc.WaitForStatus('Running',[TimeSpan]::FromSeconds(60))
+ # SCM can report Running before the bridge's background initialization fails.
+ for($i=0; $i -lt 8; $i++) {
+  Start-Sleep -Milliseconds 250
+  $svc.Refresh()
+  if($svc.Status -ne 'Running') { throw "The GEX Maestro Bridge service stopped during startup (status: $($svc.Status)). Check the Windows Application event log." }
+ }
+}
+function ShouldStartBridge($state) {
+ if($state.PSObject.Properties['RestartService']) { return $state.RestartService }
+ # Older installers stored only the previous running state.
+ $svc=Get-Service $service -ErrorAction SilentlyContinue
+ return $state.WasRunning -or ($svc -and $svc.StartType -eq 'Automatic')
 }
 if($Action -eq 'prepare') {
  if((Test-Path $stateFile) -and -not (Test-Path (Join-Path $stateDir 'backup'))) { Remove-Item $stateFile -Force }
@@ -68,6 +94,7 @@ if($Action -eq 'prepare') {
  if([version]$Version -lt [version]$oldVersion) { throw "Refusing downgrade ($oldVersion -> $Version)." }
  $svc=Get-Service $service -ErrorAction SilentlyContinue
  $wasRunning=$svc -and $svc.Status -in @('Running','StartPending')
+ $restartService=$wasRunning -or ($svc -and $svc.StartType -eq 'Automatic')
  try {
   StopBridge $svc $InstallDir
   New-Item -ItemType Directory -Force -Path $stateDir | Out-Null
@@ -77,7 +104,7 @@ if($Action -eq 'prepare') {
   Copy-Item (Join-Path $InstallDir '*') $backup -Recurse -Force
   BackupDefinitions
   $stateTemp=Join-Path $stateDir 'state.tmp'
-  @{WasRunning=$wasRunning;OldVersion=$oldVersion;InstallDir=$InstallDir} | ConvertTo-Json | Set-Content $stateTemp -Encoding UTF8
+  @{WasRunning=$wasRunning;RestartService=$restartService;OldVersion=$oldVersion;InstallDir=$InstallDir} | ConvertTo-Json | Set-Content $stateTemp -Encoding UTF8
   Move-Item -LiteralPath $stateTemp -Destination $stateFile
  } catch {
   if($wasRunning) {
@@ -91,13 +118,12 @@ if($Action -eq 'prepare') {
  StopBridge (Get-Service $service -ErrorAction SilentlyContinue) $state.InstallDir
  Copy-Item (Join-Path $stateDir 'backup\*') $state.InstallDir -Recurse -Force
  RestoreMissingDefinitions
- if($state.WasRunning) { StartBridge }
+ if(ShouldStartBridge $state) { StartBridge }
  Remove-Item $stateDir -Recurse -Force
 } elseif($Action -eq 'complete') {
  if(-not (Test-Path $stateFile)) { throw 'Bridge upgrade preparation state is missing.' }
  $state=Get-Content $stateFile -Raw | ConvertFrom-Json
  RestoreMissingDefinitions
- $svc=Get-Service $service -ErrorAction SilentlyContinue
- if($svc -and ($state.WasRunning -or $svc.StartType -eq 'Automatic')) { StartBridge }
+ if(ShouldStartBridge $state) { StartBridge }
  Remove-Item $stateDir -Recurse -Force
 }

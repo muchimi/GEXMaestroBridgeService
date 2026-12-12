@@ -1,7 +1,9 @@
 #define AppName "GEX Maestro Bridge"
 #ifndef AppVersion
-#define AppVersion "0.1.1"
+#define AppVersion "0.1.5"
 #endif
+#define SetupRevision "1"
+#define SetupVersion AppVersion + "." + SetupRevision
 #ifndef PayloadDir
 #define PayloadDir AddBackslash(SourcePath) + "..\payload"
 #endif
@@ -14,7 +16,8 @@ AppPublisher=EMCS
 SignTool=gexbridge
 SignedUninstaller=yes
 #endif
-VersionInfoVersion={#AppVersion}.0
+VersionInfoVersion={#SetupVersion}
+VersionInfoTextVersion={#SetupVersion}
 DefaultDirName=C:\GremlinEx\GEXMaestroBridge
 DefaultGroupName=GEX Maestro Bridge
 OutputDir=..\artifacts\installer
@@ -49,6 +52,7 @@ var
   RemoteBox, ServiceBox, FirewallBox, AnyBox: TNewCheckBox;
   WarningText: TNewStaticText;
   UpgradePrepared: Boolean;
+  UpgradeFailed: Boolean;
   PreserveSettingsOnUninstall: Boolean;
   UninstallSettings: AnsiString;
 
@@ -107,7 +111,7 @@ end;
 
 procedure InitializeWizard;
 begin
-  WarningPage := CreateCustomPage(wpWelcome, 'Administrator access and security', 'Review privileged operations before proceeding');
+  WarningPage := CreateCustomPage(wpWelcome, 'Administrator access and security', 'GEX Maestro Bridge Setup {#SetupVersion}');
   WarningText := TNewStaticText.Create(WarningPage);
   WarningText.Parent := WarningPage.Surface;
   WarningText.SetBounds(0, 8, WarningPage.SurfaceWidth, 180);
@@ -212,11 +216,19 @@ begin
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
-var Params, Mode, Scope, UpgradeError: String; ResultCode: Integer;
+var Params, Mode, Scope, UpgradeError, RollbackError: String; ResultCode: Integer;
 begin
   if CurStep = ssPostInstall then begin
     if UpgradePrepared then begin
-      if not RunUpgrade('complete', UpgradeError) then RaiseException('Could not complete the bridge upgrade.' + #13#10 + UpgradeError);
+      if not RunUpgrade('complete', UpgradeError) then begin
+        UpgradeFailed := True;
+        if RunUpgrade('rollback', RollbackError) then begin
+          UpgradePrepared := False;
+          RaiseException('Could not complete the bridge upgrade. The previous bridge was restored.' + #13#10 + UpgradeError);
+        end;
+        RaiseException('Could not complete the bridge upgrade or restore the previous bridge.' + #13#10 +
+          UpgradeError + #13#10 + RollbackError);
+      end;
       UpgradePrepared := False;
       exit;
     end;
@@ -238,10 +250,16 @@ begin
   end;
 end;
 
+function GetCustomSetupExitCode: Integer;
+begin
+  // An exception in ssPostInstall can leave Setup's normal exit code at zero.
+  if UpgradeFailed then Result := 10 else Result := 0;
+end;
+
 procedure DeinitializeSetup();
 var UpgradeError: String;
 begin
-  if UpgradePrepared and not RunUpgrade('rollback', UpgradeError) then
+  if UpgradePrepared and not UpgradeFailed and not RunUpgrade('rollback', UpgradeError) then
     Log('Bridge upgrade rollback failed: ' + UpgradeError);
 end;
 
