@@ -75,6 +75,29 @@ public sealed class DefinitionCatalog(IMaestroBackend backend, int maxDevices, s
         catch { if (!wasActive) backend.Remove(definition.Id); throw; }
         return info;
     }
+    internal DeviceInfo? ApplyRailInstallRequest(string request)
+    {
+        if (!File.Exists(request)) return null;
+        var device = EnsureRailCab();
+        File.Delete(request);
+        return device;
+    }
+
+    private DeviceInfo EnsureRailCab()
+    {
+        var existing = Definitions().Where(row => row.Kind == "profile" &&
+            row.ProfileId.Equals(RailCab.ProfileId, StringComparison.OrdinalIgnoreCase))
+            .OrderByDescending(row => row.Enabled).FirstOrDefault();
+        if (existing is not null)
+            return backend.Devices().FirstOrDefault(device => device.Id == existing.Id) ?? Activate(existing.Id);
+
+        string? id = Enumerable.Range(1, GexDeviceIdentity.MaxDevices)
+            .Select(number => $"gex-{number}").FirstOrDefault(candidate => !_items.ContainsKey(candidate));
+        if (id is null) throw new InvalidOperationException("No free GEX joystick slot for the rail cab.");
+        return DefineAndActivate(new(id, "profile", RailCab.ProfileId, RailCab.Name,
+            VendorId: RailCab.VendorId, ProductId: RailCab.ProductId));
+    }
+
     public DeviceInfo Activate(string id)
     {
         var d = Get(id); return DefineAndActivate(d with { Enabled = true });

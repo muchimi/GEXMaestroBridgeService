@@ -78,7 +78,8 @@ public sealed class OscOptions
     }
 }
 
-public sealed class OscWorker(IMaestroBackend backend, OscOptions options, ILogger<OscWorker> logger) : BackgroundService
+public sealed class OscWorker(IMaestroBackend backend, OscOptions options, ILogger<OscWorker> logger,
+    TaskCompletionSource<CommandRouter>? localRouter = null) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -93,8 +94,23 @@ public sealed class OscWorker(IMaestroBackend backend, OscOptions options, ILogg
         backend.Initialize(options.InstallDriverOnStart);
         var catalog = new DefinitionCatalog(backend, options.MaxDevices, definitionsPath);
         catalog.Restore();
+        if (!options.Mock)
+        {
+            string request = Path.Combine(AppContext.BaseDirectory, "gex-rail.install");
+            try
+            {
+                if (catalog.ApplyRailInstallRequest(request) is { } device)
+                    logger.LogInformation("Rail cab available as {Id}", device.Id);
+            }
+            catch (Exception error)
+            {
+                logger.LogWarning(error, "Rail cab setup could not be completed. It will be retried when the Bridge starts.");
+            }
+        }
         using var gaze = options.TobiiGazeEnabled ? TobiiGaze.Open(options.TobiiSdkDirectory, logger) : null;
-        var router = new CommandRouter(backend, options.MaxDevices, SystemDevices.Enumerate, catalog, () => gaze?.Read());
+        var router = new CommandRouter(backend, options.MaxDevices, SystemDevices.Enumerate, catalog, () => gaze?.Read(),
+            traceCommands: !options.Mock || localRouter is null);
+        localRouter?.TrySetResult(router);
         var localAddresses = System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces()
             .SelectMany(adapter => adapter.GetIPProperties().UnicastAddresses)
             .Select(address => address.Address).ToHashSet();

@@ -37,7 +37,9 @@ public sealed record ProfileInfo(string Id, string Name, int VendorId, int Produ
 public sealed record DeviceInfo(string Id, string ProfileId, string Name, int TransportIndex,
     bool Controllable = true, string Type = "unknown", ProfileInfo? MaestroProfile = null,
     string? IdentityKey = null, string? InstanceToken = null, string? HidParentIdPrefix = null, int? FailoverVjoyId = null);
-public sealed record StateInfo(Dictionary<string, float> Axes, long Buttons, int Hat, int[]? PressedButtons = null, int[]? Hats = null);
+public sealed record StateInfo(Dictionary<string, float> Axes, long Buttons, int Hat, int[]? PressedButtons = null, int[]? Hats = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    RailCabFeedback? RailCab = null);
 
 // All HIDMaestro API methods are called by a single serialized command loop.
 public interface IMaestroBackend : IDisposable
@@ -124,6 +126,7 @@ public sealed class MockBackend : IMaestroBackend
         public uint Buttons;
         public int Hat = 0;
         public CustomJoystick? Custom;
+        public RailCab? RailCab;
     }
     private readonly Dictionary<string, Device> _devices = new(StringComparer.Ordinal);
     private readonly ProfileInfo _profile = new("mock-gamepad", "Mock gamepad (no hardware)", 0, 0,
@@ -131,7 +134,7 @@ public sealed class MockBackend : IMaestroBackend
     private readonly ProfileInfo _wirelessProfile = new("xbox-360-wireless", "Xbox 360 Wireless Controller", 0x045E, 0x0719,
         "gamepad", true, 32, ["X", "Y", "Rx", "Ry", "Z", "Rz"], true, 0, 7, null);
     public void Initialize(bool installDriver) { }
-    public IReadOnlyList<ProfileInfo> Profiles() => [_profile];
+    public IReadOnlyList<ProfileInfo> Profiles() => [_profile, RailCab.Capabilities()];
     public IReadOnlyList<DeviceInfo> Devices() => _devices.Values.Select(d => d.Info)
         .OrderBy(d => GexDeviceIdentity.SortOrder(d.Id)).ThenBy(d => d.Id, StringComparer.Ordinal).ToArray();
     private int NextTransportIndex() => Enumerable.Range(0, _devices.Count + 1)
@@ -140,10 +143,14 @@ public sealed class MockBackend : IMaestroBackend
     public DeviceInfo Create(string id, string profileId, string? name = null)
     {
         BackendValidation.DeviceId(id);
+        bool isRailCab = profileId.Equals(RailCab.ProfileId, StringComparison.OrdinalIgnoreCase);
+        var profile = isRailCab ? RailCab.Capabilities() : _profile;
         if (_devices.TryGetValue(id, out var existing))
-            return existing.Profile.Id == profileId && existing.Profile.Name == (name ?? _profile.Name) ? existing.Info : throw new InvalidOperationException("Device ID already has a different profile");
-        if (profileId != _profile.Id) throw new KeyNotFoundException("Unknown mock profile");
-        var d = new Device(id, _profile with { Name = name ?? _profile.Name }, "profile", _profile.Name);
+            return existing.Profile.Id.Equals(profileId, StringComparison.OrdinalIgnoreCase) && existing.Profile.Name == (name ?? profile.Name)
+                ? existing.Info : throw new InvalidOperationException("Device ID already has a different profile");
+        if (!isRailCab && profileId != _profile.Id) throw new KeyNotFoundException("Unknown mock profile");
+        var d = new Device(id, profile with { Name = name ?? profile.Name }, "profile", profile.Name)
+            { RailCab = isRailCab ? new RailCab() : null };
         d.Info = d.Info with { TransportIndex = NextTransportIndex() };
         _devices.Add(id, d); return d.Info;
     }
@@ -179,7 +186,7 @@ public sealed class MockBackend : IMaestroBackend
 
     public void GamepadAxis(string id, string role, float value)
     {
-        if (Get(id).Custom is not null) throw new ArgumentException("Use /maestro_axis for custom joysticks");
+        if (Get(id) is { Custom: not null } or { RailCab: not null }) throw new ArgumentException("Use /maestro_axis for this device");
         string axis = role.ToUpperInvariant() switch { "LX" => "X", "LY" => "Y", "RX" => "Rx", "RY" => "Ry", "LT" => "Z", "RT" => "Rz", _ => throw new ArgumentException("Invalid role") };
         Axis(id, axis, value);
     }
@@ -192,10 +199,11 @@ public sealed class MockBackend : IMaestroBackend
                 VendorId = d.Profile.VendorId, ProductId = d.Profile.ProductId, Kind = d.Kind, UsedProfileName = null };
         return d.Profile with { Kind = d.Kind, UsedProfileName = d.UsedProfileName };
     }
-    public StateInfo State(string id) { var d = Get(id); return d.Custom?.State() ?? new(new(d.Axes), d.Buttons, d.Hat); }
+    public StateInfo State(string id) { var d = Get(id); return d.RailCab?.State() ?? d.Custom?.State() ?? new(new(d.Axes), d.Buttons, d.Hat); }
     public void Button(string id, object selector, bool pressed)
     {
         var d = Get(id);
+        if (d.RailCab is not null) { d.RailCab.Button(selector, pressed, _ => { }); return; }
         if (d.Custom is not null)
         { if (selector is not int number) throw new ArgumentException("Custom buttons need int32"); d.Custom.Button(number, pressed, _ => { }); return; }
         int bit = selector is string name ? name.ToLowerInvariant() switch
@@ -206,16 +214,18 @@ public sealed class MockBackend : IMaestroBackend
     public void Axis(string id, string axis, float value)
     {
         var d = Get(id); BackendValidation.AxisValue(value);
+        if (d.RailCab is not null) { d.RailCab.Axis(axis, value, _ => { }); return; }
         if (d.Custom is not null) { d.Custom.Axis(axis, value, _ => { }); return; }
         string? actual = d.Profile.Axes.FirstOrDefault(a => a.Equals(axis, StringComparison.OrdinalIgnoreCase));
         if (actual is null) throw new ArgumentException("Axis unavailable in profile");
         d.Axes[actual] = value;
     }
-    public void Hat(string id, int index, int direction) { var d = Get(id); if (d.Custom is not null) { d.Custom.Hat(index, direction, _ => { }); return; } BackendValidation.HatValue(index, direction); d.Hat = direction; }
-    public void Reset(string id) { var d = Get(id); if (d.Custom is not null) { d.Custom = new(d.Custom.ButtonCount, d.Custom.AxisCount, d.Custom.HatCount); return; } d.Axes.Clear(); d.Buttons = 0; d.Hat = 0; }
+    public void Hat(string id, int index, int direction) { var d = Get(id); if (d.RailCab is not null) throw new ArgumentException("The rail cab has no hat"); if (d.Custom is not null) { d.Custom.Hat(index, direction, _ => { }); return; } BackendValidation.HatValue(index, direction); d.Hat = direction; }
+    public void Reset(string id) { var d = Get(id); if (d.RailCab is not null) { d.RailCab.Reset(_ => { }); return; } if (d.Custom is not null) { d.Custom = new(d.Custom.ButtonCount, d.Custom.AxisCount, d.Custom.HatCount); return; } d.Axes.Clear(); d.Buttons = 0; d.Hat = 0; }
     public float ReadAxis(string id, string axis)
     {
         var d = Get(id);
+        if (d.RailCab is not null) return d.RailCab.ReadAxis(axis);
         if (d.Custom is not null) return d.Custom.ReadAxis(axis);
         string? actual = d.Profile.Axes.FirstOrDefault(a => a.Equals(axis, StringComparison.OrdinalIgnoreCase));
         if (actual is null) throw new ArgumentException("Axis unavailable");
@@ -224,6 +234,7 @@ public sealed class MockBackend : IMaestroBackend
     public int ReadButton(string id, object selector)
     {
         var d = Get(id);
+        if (d.RailCab is not null) return d.RailCab.ReadButton(selector);
         if (d.Custom is not null) return selector is int number ? d.Custom.ReadButton(number) : throw new ArgumentException("Custom buttons need int32 indices");
         int bit = selector is string name ? name.ToLowerInvariant() switch
         { "a" => 0, "b" => 1, "x" => 2, "y" => 3, _ => throw new ArgumentException("Mock supports named buttons A/B/X/Y") }
@@ -232,12 +243,12 @@ public sealed class MockBackend : IMaestroBackend
     }
     public int ReadHat(string id, int index)
     {
-        var d = Get(id); if (d.Custom is not null) return d.Custom.ReadHat(index);
+        var d = Get(id); if (d.RailCab is not null) throw new ArgumentException("The rail cab has no hat"); if (d.Custom is not null) return d.Custom.ReadHat(index);
         BackendValidation.HatValue(index, 0); return d.Hat;
     }
     public float ReadGamepadAxis(string id, string role)
     {
-        if (Get(id).Custom is not null) throw new ArgumentException("Use /maestro_axis for custom joysticks");
+        if (Get(id) is { Custom: not null } or { RailCab: not null }) throw new ArgumentException("Use /maestro_axis for this device");
         string axis = role.ToUpperInvariant() switch { "LX" => "X", "LY" => "Y", "RX" => "Rx", "RY" => "Ry", "LT" => "Z", "RT" => "Rz", _ => throw new ArgumentException("Invalid role") };
         return ReadAxis(id, axis);
     }

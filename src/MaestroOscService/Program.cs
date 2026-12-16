@@ -168,6 +168,28 @@ builder.Services.AddSingleton<IMaestroBackend>(_ =>
 #endif
 });
 builder.Services.AddHostedService<OscWorker>();
+var localHid = builder.Configuration.GetSection("LocalHid").Get<LocalHidOptions>() ?? new();
+if (localHid.EnableControllerTraffic)
+    builder.Services.AddSingleton(new TaskCompletionSource<CommandRouter>(TaskCreationOptions.RunContinuationsAsynchronously));
+if (!options.Mock || localHid.EnableControllerTraffic)
+{
+    IReadOnlyList<LocalHidClient> configuredClients = [];
+    try
+    {
+        if (!options.Mock) configuredClients = localHid.Validate();
+    }
+    catch (Exception ex) when (ex is ArgumentException or FormatException)
+    {
+        Console.Error.WriteLine($"Local HID configuration ignored: {ex.Message}");
+    }
+    Func<ILocalHidSession>? createHidSession = null;
+#if !MOCK_ONLY
+    if (!options.Mock) createHidSession = () => new LocalHidDevices();
+#endif
+    builder.Services.AddHostedService<LocalHidPipe>(sp => new(configuredClients,
+        sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<LocalHidPipe>>(), createHidSession,
+        sp.GetService<TaskCompletionSource<CommandRouter>>(), options.Mock));
+}
 await builder.Build().RunAsync();
 
 static void RunSc(string arguments)

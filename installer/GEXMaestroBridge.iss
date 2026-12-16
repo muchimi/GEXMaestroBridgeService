@@ -1,6 +1,6 @@
 #define AppName "GEX Maestro Bridge"
 #ifndef AppVersion
-#define AppVersion "0.1.5"
+#define AppVersion "0.1.9"
 #endif
 #define SetupRevision "1"
 #define SetupVersion AppVersion + "." + SetupRevision
@@ -18,7 +18,7 @@ SignedUninstaller=yes
 #endif
 VersionInfoVersion={#SetupVersion}
 VersionInfoTextVersion={#SetupVersion}
-DefaultDirName=C:\GremlinEx\GEXMaestroBridge
+DefaultDirName={autopf}\GEXMaestroBridge
 DefaultGroupName=GEX Maestro Bridge
 OutputDir=..\artifacts\installer
 OutputBaseFilename=GEXMaestroBridgeSetup-{#AppVersion}-x64
@@ -33,6 +33,9 @@ LicenseFile=..\licenses\GPL-3.0.txt
 DisableProgramGroupPage=yes
 CloseApplications=yes
 RestartApplications=no
+UsePreviousTasks=no
+[Tasks]
+Name: "gexrail"; Description: "Install the gex-rail virtual train cab"; GroupDescription: "Optional controllers:"
 [Files]
 Source: "upgrade.ps1"; Flags: dontcopy
 Source: "{#PayloadDir}\*"; DestDir: "{app}"; Excludes: "appsettings.json,devices.json,devices.mock.json"; Flags: recursesubdirs createallsubdirs ignoreversion
@@ -41,6 +44,9 @@ Source: "configure.ps1"; DestDir: "{app}\installer"; Flags: ignoreversion
 Source: "configure.cmd"; DestDir: "{app}\installer"; Flags: ignoreversion
 Source: "upgrade.ps1"; DestDir: "{app}\installer"; Flags: ignoreversion
 Source: "upgrade.cmd"; DestDir: "{app}\installer"; Flags: ignoreversion
+Source: "install-rail.ps1"; DestDir: "{app}\installer"; Flags: ignoreversion
+[UninstallDelete]
+Type: files; Name: "{app}\gex-rail.install"
 [Icons]
 Name: "{autoprograms}\GEX Maestro Bridge Console"; Filename: "{app}\GEXMaestroBridgeService.exe"; Check: IsConsole
 Name: "{autoprograms}\Uninstall GEX Maestro Bridge"; Filename: "{uninstallexe}"
@@ -53,6 +59,7 @@ var
   WarningText: TNewStaticText;
   UpgradePrepared: Boolean;
   UpgradeFailed: Boolean;
+  RailSetupFailed: Boolean;
   PreserveSettingsOnUninstall: Boolean;
   UninstallSettings: AnsiString;
 
@@ -215,6 +222,21 @@ begin
     Result := 'Could not prepare the existing bridge for upgrade.' + #13#10 + UpgradeError;
 end;
 
+procedure InstallRailCab(RestartRunningService: Boolean);
+var Params: String; ResultCode: Integer;
+begin
+  if not WizardIsTaskSelected('gexrail') then exit;
+  Params := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File ' +
+    PsQuote(ExpandConstant('{app}\installer\install-rail.ps1')) +
+    ' -InstallDir ' + PsQuote(ExpandConstant('{app}'));
+  if RestartRunningService then Params := Params + ' -RestartRunningService';
+  if not Exec('powershell.exe', Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then begin
+    RailSetupFailed := True;
+    SuppressibleMsgBox('The Bridge software was installed, but gex-rail setup failed. ' +
+      'Check the Bridge service and Windows Application event log.', mbError, MB_OK, IDOK);
+  end;
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var Params, Mode, Scope, UpgradeError, RollbackError: String; ResultCode: Integer;
 begin
@@ -230,8 +252,10 @@ begin
           UpgradeError + #13#10 + RollbackError);
       end;
       UpgradePrepared := False;
+      InstallRailCab(True);
       exit;
     end;
+    InstallRailCab(False);
     Params := '-NoProfile -ExecutionPolicy Bypass -File ' + PsQuote(ExpandConstant('{app}\installer\configure.ps1')) +
       ' -InstallDir ' + PsQuote(ExpandConstant('{app}'));
     if UsingCustomSetup then begin
@@ -253,7 +277,9 @@ end;
 function GetCustomSetupExitCode: Integer;
 begin
   // An exception in ssPostInstall can leave Setup's normal exit code at zero.
-  if UpgradeFailed then Result := 10 else Result := 0;
+  if UpgradeFailed then Result := 10
+  else if RailSetupFailed then Result := 11
+  else Result := 0;
 end;
 
 procedure DeinitializeSetup();

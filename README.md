@@ -24,7 +24,7 @@ GEX manages the Maestro joystick and gamepad creation to ensure compatibility wi
 
 ## Capabilities
 
-The focus of the bridge module is only to work with joystick and gamepads.  It is not designed to work with other devices supported by HID Maestro as the focus is only for the mapping of joystick and gamepad devices.
+The OSC interface manages joysticks and gamepads. Bridge 0.1.7 also supports a virtual keyboard and mouse through a separate local Windows named pipe.
 
 There is no limit imposed by HID Maestro on the number of joysticks, no more than 16 is recommended, and a practical count of 4 is recommended and will be setup by GEX as a base configuration, matching the maximum DINPUT specification of 128 buttons, 8 axes and 4 hats, x4 devices.
 
@@ -48,6 +48,34 @@ The bridge also adds a custom joystick device built on the Microsoft DINPUT spec
 
 Furthermore, the bridge is configured to output standard axis, button and hat data to joysticks or gamepads, to facilitiate the use of GEX's extensive joystick mapping capabilities without having to treat gamepads that use XINPUT as different devices.
 
+
+## Local keyboard and mouse
+
+The bridge creates **gex-kbd** and **gex-mouse** on demand for an authorized local GEX session. Keyboard and mouse report commands use a dedicated Windows named pipe and have no OSC endpoints. GEX exposes a client in `gremlin.maestro_hid.MaestroHidClient`.
+
+GremlinEx Setup registers each installed executable's absolute path and SHA-256 in the machine registry. The Bridge checks the Windows-reported process image against that registration on each local connection. Versions in separate directories keep separate fingerprints, and reinstalling to an existing directory refreshes its fingerprint. A compatible packaged GremlinEx can use the pipe as a standard user from an administrator-protected installation. The installer requires elevation for HID clients registered from writable locations.
+
+To authorize a packaged build manually, set `LocalHid.ClientPath` to its full local `GremlinEx.exe` path and `LocalHid.ClientSha256` to the digest of that exact file in the Bridge's administrator-protected `appsettings.json`. Install that executable and its dependencies in a location standard users cannot modify. If debugging from Python, set `LocalHid.DebugClientPath` and `LocalHid.DebugClientSha256` to the interpreter path and digest, then run VS Code as administrator. Restart the Bridge after configuring its first client.
+
+The GEX client verifies that the Windows Bridge service owns the pipe. Both processes log a successful protocol handshake. Compatible versions can share the same Bridge regardless of their product versions.
+
+### Local HID protocol v2
+
+Connect to `\\.\pipe\GEXMaestroBridge.LocalHid.v2` with data-read, data-write, and synchronize rights. A rejected client is disconnected before its requests are read. The service sends a one-byte protocol version (`02` hex) to an authorized client. Send each request in a single pipe write and read its one-byte response before sending another. `00` means success. An invalid message causes an error response (`01`) and closes the session. Treat a broken pipe as a failed request and reconnect before sending a fresh held state.
+
+Set `LocalHid.EnableControllerTraffic` to `true` in the Bridge configuration and restart it to accept controller traffic on this same pipe. Opcode `06` carries one OSC axis, button, hat, gamepad-axis, or rail feedback command. It also accepts an OSC bundle with one control write followed by a read of that control. The full request is limited to 4096 bytes. The response starts with `00` and includes the OSC reply when the command produces one. Controller traffic shares the same device state as OSC over UDP.
+
+From the GremlinEx checkout, run `python tools/benchmark_maestro_transport.py --mock-exe <path-to-bridge-exe>` for an isolated comparison. The mock process uses a per-process pipe restricted to the current Windows user and a temporary device catalog. Use `--live <joystick-id> <gamepad-id> <rail-id>` for an installed Bridge with controller traffic enabled and the same client registration required for keyboard and mouse. The live run moves those controls while measuring and restores their initial values on completion. Close GremlinEx before a live run so the benchmark can open the HID pipe and OSC reply port. Results measure request-to-readback round trips through the Bridge.
+
+| Opcode (hex) | Payload |
+| --- | --- |
+| `01` | One modifier byte followed by 0–32 distinct USB HID keyboard usages (`04`–`A4`). This is the complete held state. Modifier bits 0–7 are left Ctrl, Shift, Alt, GUI, then right Ctrl, Shift, Alt, GUI. |
+| `02` | One held-button mask (bits 0–4 for left, right, middle, Back, Forward), signed little-endian 16-bit relative X and Y, then signed 8-bit vertical wheel and horizontal pan. |
+| `03` | No payload. Release all held keys and buttons while keeping the session open. |
+| `04` | Unsigned little-endian 16-bit X and Y, each 0-32767, for absolute pointer movement. |
+| `05` | 0-8 distinct unsigned little-endian 16-bit Consumer-page usages (1-0x3FF) for media and browser keys. This is the complete held state. |
+
+Only one local GEX session owns these devices at a time. Closing the session releases its input and removes its devices. The mouse supports relative motion and primary-screen absolute coordinates. Keyboard usages represent physical keys and follow the active Windows keyboard layout.
 
 ## Requirements and dependencies
 
@@ -86,7 +114,7 @@ dotnet run --project .\src\MaestroOscService -p:MockOnly=true -- --test
 dotnet run --project .\src\MaestroOscService -p:MockOnly=true -- --mock
 ```
 
-Mock mode exposes `mock-gamepad` plus custom joystick creation but creates no Windows hardware. To keep test definitions in a writable private location, set this before running mock mode:
+Mock mode exposes `mock-gamepad` and `gex-rail` plus custom joystick creation but creates no Windows hardware. To keep test definitions in a writable private location, set this before running mock mode:
 
 ```powershell
 $env:MAESTRO_Osc__DefinitionsPath = "$env:TEMP\MaestroOscService-devices.mock.json"
@@ -305,6 +333,28 @@ Lists are paged, default offset 0 and limit 100 (maximum 200). Each row is a sep
 Reassemble by requestId/index; packets may arrive out of order and a completion packet may arrive before rows. If rows are missing, retry the identical request from the same socket within the replay window. For a later page, use a new request ID. Inventory can change between pages; there is no snapshot across different requests.
 
 Errors are `/maestro_error` with `[requestId, originalAddress, errorCode, description]`. For control messages and malformed packets requestId is -1. Unknown addresses, wrong types, invalid ranges, unknown devices and backend errors are reported without a stack trace.
+
+### gex-rail virtual cab
+
+Bridge 0.1.9 Setup selects **Install the gex-rail virtual train cab** by default. Setup adds the cab on the next Bridge startup and reuses any saved cab on upgrade. Clearing the option skips provisioning and preserves existing device definitions. For console mode, launch the Bridge as usual after setup to apply the request.
+
+The experimental profile is also available in GEX's Maestro device manager. Include the cab in Gremlin before launching the simulator if you use a custom device selection. Map the seven axes and 44 buttons through GEX and calibrate them in the simulator. The Windows product name is `gex-rail`.
+
+| GEX axis | Cab control |
+|---|---|
+| X | Reverser |
+| Y | Combined throttle and dynamic brake |
+| Z | Automatic brake |
+| Rx | Independent brake |
+| Ry | Bail-off |
+| Rz | Wipers |
+| Slider | Headlights |
+
+Control writes use the existing `/maestro_axis/<device-id>/<axis>` and `/maestro_button/<device-id>/<button>` addresses. Axis values run from 0 to 1 over OSC, and buttons use indices 1 to 44. The profile exposes no hats.
+
+Send `/maestro_rail_feedback <device-id>` with one OSC string. The reply uses the same address and contains the device ID, three OSC int32 segment masks in left-to-right order, and an OSC int32 speaker flag (0 or 1). A value of -1 means the simulator has yet to write that field. GEX publishes these updates as `/gex-rail/display`, `/gex-rail/display/segments`, `/gex-rail/display/value` when the display is numeric, and `/gex-rail/speaker-enabled`. If several virtual cabs are active, GEX follows the first in service-device order.
+
+Open Rails, Train Sim World on PC, and Derail Valley are native integration targets. Railroader requires a compatible community mod, and Trainz setup depends on the edition. In-game device discovery and calibration still need live verification.
 
 ## Saved definitions and device ownership
 

@@ -43,18 +43,67 @@ namespace GEXMaestroBridgeService;
 /// <param name="definitions">holds Maestro device definitions</param>
 public sealed class CommandRouter(IMaestroBackend backend, int maxDevices,
     Func<IReadOnlyList<object>> systemInventory, DefinitionCatalog? definitions = null,
-    Func<(double X, double Y)?>? readGaze = null)
+    Func<(double X, double Y)?>? readGaze = null, bool traceCommands = true)
 {
+    public const string RailCabFeedbackCommand = "/maestro_rail_feedback";
     public const string GazeCommand = "/maestro_tobii_gaze";
     private readonly DefinitionCatalog _definitions = definitions ?? new(backend, maxDevices);
     private sealed record Cached(string Fingerprint, long Created, OscMessage[] Replies);
     private readonly Dictionary<(string Sender, int Id), Cached> _cache = new();
     private readonly Dictionary<string, bool> _gamepadCache = new(StringComparer.Ordinal);
+    private readonly object _dispatchLock = new();
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     public static string ToJson(object value) => JsonSerializer.Serialize(value, Json);
 
     public IReadOnlyList<OscMessage> Handle(OscMessage command, string sender)
     {
+        lock (_dispatchLock)
+            return HandleCommand(command, sender);
+    }
+
+    private static bool IsControlAddress(string address) =>
+        address.StartsWith("/maestro_axis/", StringComparison.Ordinal) ||
+        address.StartsWith("/maestro_button/", StringComparison.Ordinal) ||
+        address.StartsWith("/maestro_hat/", StringComparison.Ordinal) ||
+        address.StartsWith("/maestro_gamepad_axis/", StringComparison.Ordinal);
+
+    internal byte[]? HandleLocalControls(IReadOnlyList<OscMessage> commands)
+    {
+        // A frame can carry one operation or a control write followed by its readback.
+        if (commands.Count is < 1 or > 2) return null;
+        var first = commands[0];
+        if (first.Address == RailCabFeedbackCommand)
+        {
+            if (commands.Count != 1 || first.Arguments is not [string]) return null;
+        }
+        else if (!IsControlAddress(first.Address) || first.Arguments.Length > 1 ||
+            (commands.Count == 2 && (first.Arguments.Length != 1 ||
+                commands[1].Address != first.Address || commands[1].Arguments.Length != 0)))
+            return null;
+
+        lock (_dispatchLock)
+        {
+            foreach (var command in commands)
+            {
+                var replies = HandleCommand(command, "local HID pipe");
+                if (replies.Count != 0) return [0, .. OscCodec.Encode(replies[0])];
+            }
+        }
+        return [0];
+    }
+
+    private IReadOnlyList<OscMessage> HandleCommand(OscMessage command, string sender)
+    {
+        if (command.Address == RailCabFeedbackCommand)
+        {
+            if (command.Arguments is not [string deviceId]) return [];
+            RailCabFeedback? feedback;
+            try { feedback = backend.State(deviceId).RailCab; }
+            catch (KeyNotFoundException) { return []; }
+            if (feedback is null) return [];
+            int speaker = feedback.SpeakerEnabled is bool enabled ? (enabled ? 1 : 0) : -1;
+            return [new(RailCabFeedbackCommand, deviceId, feedback.Left, feedback.Middle, feedback.Right, speaker)];
+        }
         // A gaze query reads the latest sample even when a client retries its request ID.
         if (command.Address == GazeCommand)
         {
@@ -63,12 +112,9 @@ public sealed class CommandRouter(IMaestroBackend backend, int maxDevices,
             var gaze = readGaze?.Invoke();
             return [new("/maestro_tobii_gaze_result", requestId, gaze.HasValue, gaze?.X ?? 0.0, gaze?.Y ?? 0.0)];
         }
-        if (Environment.UserInteractive)
+        if (Environment.UserInteractive && traceCommands)
             Console.WriteLine($"[{DateTime.Now:HH:mm:ss.fff}] Received command from {sender}: {command.Address} ({command.Arguments.Length} args) [{FormatArguments(command.Arguments)}]");
-        if (command.Address.StartsWith("/maestro_axis/", StringComparison.Ordinal) ||
-            command.Address.StartsWith("/maestro_button/", StringComparison.Ordinal) ||
-            command.Address.StartsWith("/maestro_hat/", StringComparison.Ordinal) ||
-            command.Address.StartsWith("/maestro_gamepad_axis/", StringComparison.Ordinal))
+        if (IsControlAddress(command.Address))
             return HandleControl(command);
         int id = command.Arguments.FirstOrDefault() is int n && n >= 0 ? n : -1;
         if (id < 0) return [Error(-1, command.Address, "bad_arguments", "First argument must be a nonnegative OSC int32 request ID")];
