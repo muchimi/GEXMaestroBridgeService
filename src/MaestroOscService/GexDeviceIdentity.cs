@@ -13,6 +13,13 @@ public static class GexDeviceIdentity
     public const int MaxDevices = 256;
     private static readonly ConcurrentDictionary<int, string> OrderedKeys = new();
 
+    internal static void Forget(string id)
+    {
+        if (JoystickNumber(id) is int n) OrderedKeys.TryRemove(n, out _);
+    }
+
+    internal static void ForgetAll() => OrderedKeys.Clear();
+
     public static int? JoystickNumber(string id)
     {
         if (!id.StartsWith("gex-", StringComparison.Ordinal) ||
@@ -65,8 +72,50 @@ public static class GexDeviceIdentity
     }
 
     public static string KeyFor(string id, bool custom = false) => JoystickNumber(id) is int number
-        ? OrderedKeys.GetOrAdd(number, FindOrderedKey)
+        ? OrderedKeys.GetOrAdd(number, n => FindOrderedKey(n, 0))
         : (custom ? "GEX:" : "MaestroOscService:") + id;
+
+    // A vetoed removal can leave the SDK holding its key until this process exits.
+    // Start with the durable key on every create. Recovery keys stay in the same
+    // joystick sort range and never change the service ID, VID or PID.
+    internal static T CreateWithIdentity<T>(string id, bool custom, bool rail, Func<string, T> create,
+        Func<Exception, string, bool> retainedHere, string? profileId = null,
+        Action<string, InvalidOperationException>? onNodeFailure = null)
+    {
+        string original = KeyFor(id, custom);
+        int? joystick = JoystickNumber(id);
+        bool managed = joystick.HasValue || GamepadNumber(id).HasValue || rail || id == RailCab.ProfileId;
+        bool retriedNode = false;
+        for (int attempt = 0; ; attempt++)
+        {
+            string key = attempt == 0 ? original : joystick is int number
+                ? FindOrderedKey(number, attempt)
+                : FormattableString.Invariant($"{original}:recovery:{attempt}");
+            try { return create(key); }
+            catch (InvalidOperationException e) when (managed)
+            {
+                if (attempt < 16 && retainedHere(e, key)) continue;
+                // HIDMaestro 2.1 wraps several SetupAPI failures in the same exception.
+                // A stale parent can block registration even after the lease was released.
+                // Try one different instance path, never loop on a machine-wide failure.
+                if (profileId is null || !IsNodeFailure(e, profileId)) throw;
+                onNodeFailure?.Invoke(key, e);
+                if (retriedNode || attempt >= 16)
+                    throw new InvalidOperationException(
+                        $"{e.Message} Windows could not register {id} with a replacement identity. " +
+                        "Check bridge permissions and the host's Windows SetupAPI device log (setupapi.dev.log).", e);
+                retriedNode = true;
+            }
+        }
+    }
+
+    private static bool IsNodeFailure(InvalidOperationException error, string profileId)
+    {
+        string prefix = $"DeviceNodeCreator.CreateDeviceNode failed for profile '{profileId}' at index ";
+        return error.GetType() == typeof(InvalidOperationException) &&
+            error.Message.StartsWith(prefix, StringComparison.Ordinal) && error.Message.EndsWith('.') &&
+            int.TryParse(error.Message.AsSpan(prefix.Length..^1), NumberStyles.None, CultureInfo.InvariantCulture, out _);
+    }
 
     private static byte[] Digest(string key) => SHA256.HashData(Encoding.UTF8.GetBytes(HashDomain + key.Trim()));
 
@@ -74,16 +123,18 @@ public static class GexDeviceIdentity
 
     public static string ParentIdPrefix(string key) => $"1&{BinaryPrimitives.ReadUInt32BigEndian(Digest(key)):x}&0";
 
-    private static string FindOrderedKey(int number)
+    private static string FindOrderedKey(int number, int attempt)
     {
         // SDK tokens are hashes, so zero-padding a service ID does not order them.
         // Reserve byte ranges 0x10..0x1f for GEX 1..16. Their eight-digit HID
         // ParentIdPrefix hashes and sixteen-digit HM_ tokens have the same order.
         // The namespace and first successful nonce are fixed across every life;
         // neither the active device count nor the transport slot enters this key.
+        string prefix = FormattableString.Invariant($"GEX:ordered-joystick:v1:{number:D2}:");
+        if (attempt != 0) prefix += FormattableString.Invariant($"recovery:{attempt}:");
         for (int nonce = 0; nonce < 1048576; nonce++)
         {
-            string key = FormattableString.Invariant($"GEX:ordered-joystick:v1:{number:D2}:{nonce}");
+            string key = prefix + nonce.ToString(CultureInfo.InvariantCulture);
             byte[] digest = Digest(key);
             // Preserve all original 1..16 keys. Later devices use ascending
             // twelve-bit prefixes, computed lazily, without exhausting a byte.

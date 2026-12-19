@@ -54,6 +54,7 @@ public sealed record StartupArguments(int? ReceivePort, int? OutputPort, bool Mo
           --install          Register an automatic Windows service; does not start it.
           --uninstall        Stop and unregister the Windows service.
           --start            Start the registered Windows service.
+          --restart          Restart the Windows service, disconnecting all bridge devices and restoring enabled ones.
           --stop             Stop the registered Windows service if running.
 
         Runtime options:
@@ -84,7 +85,7 @@ public sealed record StartupArguments(int? ReceivePort, int? OutputPort, bool Mo
         Named port/configuration values accept a space or = before the value.
         Ports must be different integers in 1..65535. A receive-only override selects
         receive port + 1 for replies; receive port 65535 needs an explicit output port.
-        No arguments explicitly selects ports 8010/8011, overriding configured ports.
+        With no arguments, configured ports apply (defaults 8010 and 8011).
         --install and --start do not save or forward runtime arguments to the service.
         See COMMAND-LINE.md for service IP/port configuration and examples in both shells.
         """;
@@ -94,19 +95,6 @@ public sealed record StartupArguments(int? ReceivePort, int? OutputPort, bool Mo
         int? receive = null, output = null;
         bool mock = false;
         var host = new List<string>();
-        // provide defaults
-        if (args.Length == 0)
-        {
-            // provide defaults if no argument supplied and run on console mode
-            // use default host IP and ports
-            var hostIP = NetworkDefaults.ResolveHostIPv4().ToString();
-            if (Environment.UserInteractive)
-            {
-                Console.WriteLine("No arguments supplied, using default ports 8010 and 8011.");
-                Console.WriteLine("Use --help for usage information.");
-            }
-            return new(8010, 8011, false, new string[] { hostIP?.ToString() ?? "127.0.0.1" });
-        }
 
         for (int i = 0; i < args.Length; i++)
         {

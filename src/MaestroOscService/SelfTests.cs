@@ -36,6 +36,24 @@ public static class SelfTests
     {
         int checks = PortSettingsTests.Run() + GexDeviceIdentityTests.Run() + LocalHidTests.Run() + RailCabTests.Run();
         void Check(bool pass, string name) { if (!pass) throw new Exception("FAIL: " + name); checks++; }
+        var veto = new RemovalVeto();
+        veto.Track("gex-1", "HM_100F4FCFCD928C65");
+        const string sample = """
+            <Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><EventData>
+            <Data Name="ProcessId">4321</Data><Data Name="ProcessName">\Device\Volume\sim.exe</Data>
+            <Data Name="CommandLine">private arguments</Data>
+            <Data Name="DeviceInstance">ROOT\HIDCLASS\HM_100F4FCFCD928C65</Data>
+            </EventData></Event>
+            """;
+        Check(veto.Describe(sample) == @"gex-1 — \Device\Volume\sim.exe (PID 4321)", "veto includes full image path and PID without arguments");
+        Check(veto.Describe(sample.Replace("CD928C65", "CD928C66")) is null, "ignore unrelated removal");
+        string many = string.Join("\n", Enumerable.Range(1, 128).Select(i => $"gex-{i} — C:\\{new string('界', 200)}.exe (PID {i})"));
+        var notices = RemovalVeto.Notifications(5, "/maestro_delete_all", many).ToArray();
+        Check(notices.Length > 1 && string.Join("\n", notices.Select(n => OscCodec.Decode(OscCodec.Encode(n)).Single().Arguments[2]))
+            == many, "large veto lists preserve complete Unicode paths across datagrams");
+        Check(veto.Describe(sample.Replace("DeviceInstance", "VetoingDevices")
+            .Replace(@"ROOT\HIDCLASS\HM_100F4FCFCD928C65", @"HID\HIDCLASS\1&amp;100f4fcf&amp;0&amp;0000"))
+            == @"gex-1 — \Device\Volume\sim.exe (PID 4321)", "match vetoing HID child");
         void Reject(byte[] data, string name)
         {
             try { OscCodec.Decode(data); throw new Exception("FAIL: accepted " + name); }
@@ -111,7 +129,7 @@ public static class SelfTests
         Check(Call("/other_axis", "pad", "X", 0f).Address == "/maestro_error", "prefix enforcement");
         var arityError = Call("/maestro_reset");
         Check(arityError.Address == "/maestro_error", "arity");
-        Check((int)arityError.Arguments[0] == id && Equals(arityError.Arguments[1], "/maestro_reset"), "management error includes request id and command name");
+        Check(Equals(arityError.Arguments[0], id) && Equals(arityError.Arguments[1], "/maestro_reset"), "management error includes request id and command name");
         var replay = new OscMessage("/maestro_reset", 10000, "pad");
         var first = router.Handle(replay, "client"); WriteNoReply("/maestro_button/pad/1", 1);
         Check(router.Handle(replay, "client").SequenceEqual(first) && backend.ReadButton("pad", 1) == 1, "management replay does not reapply reset");
@@ -159,6 +177,17 @@ public static class SelfTests
         Check(Call("/maestro_rename", "hotas", "Inactive renamed").Address == "/maestro_renamed", "rename inactive");
         Check(Call("/maestro_activate", "hotas").Address == "/maestro_created", "reactivate custom");
         Check(backend.Devices().Single().Name == "Inactive renamed", "reactivated name");
+        var identity = backend.Devices().Single().IdentityKey;
+        backend.Button("hotas", 1, true);
+        var rebuild = new OscMessage("/maestro_recreate", ++id, "hotas");
+        Check(router.Handle(rebuild, "client").Single().Address == "/maestro_created" &&
+            backend.ReadButton("hotas", 1) == 0 && backend.Devices().Single().IdentityKey == identity,
+            "recreate resets input and reuses the identity at capacity");
+        backend.Button("hotas", 1, true);
+        router.Handle(rebuild, "client");
+        Check(backend.ReadButton("hotas", 1) == 1, "duplicate recreate request cannot remove the replacement");
+        Check(Call("/maestro_recreate", "absent").Address == "/maestro_error" && backend.Devices().Count == 1,
+            "unknown recreate does not touch a live controller");
         Call("/maestro_delete", "hotas");
         Check(Call("/maestro_activate", "hotas").Address == "/maestro_error", "delete erases definition");
         string tempDir = Path.Combine(Path.GetTempPath(), "maestro-test-" + Guid.NewGuid().ToString("N"));
@@ -172,6 +201,37 @@ public static class SelfTests
             var restored = new DefinitionCatalog(after, 8, Path.Combine(tempDir, "devices.json")); restored.Restore();
             Check(restored.Definitions().Count == 2 && after.Devices().Single().Id == "persist", "disk restore enabled state");
             Check(after.Capabilities("persist").HatCount == 4 && after.State("persist").PressedButtons!.Length == 0, "restored layout is neutral");
+            store.DefineAndActivate(new("gex-1", "custom", "custom-gex-1", "First", 32, 4, 1));
+            using var partial = new MockBackend();
+            partial.CreateCustom("gex-1", "Conflict", 16, 2, 0, 1, 1);
+            string file = Path.Combine(tempDir, "devices.json");
+            string saved = File.ReadAllText(file);
+            var recovery = new DefinitionCatalog(partial, 8, file);
+            var failures = new List<string>();
+            recovery.Restore((device, _) => failures.Add(device.Id));
+            Check(failures.SequenceEqual(["gex-1"]) && partial.Devices().Any(d => d.Id == "persist"),
+                "failed activation does not prevent subsequent restores");
+            Check(recovery.Definitions().Single(d => d.Id == "gex-1").Enabled && File.ReadAllText(file) == saved,
+                "activation failure preserves enabled definitions");
+            var recoveringRouter = new CommandRouter(partial, 8, () => [], recovery);
+            Check(recoveringRouter.Handle(new OscMessage("/maestro_ping", 1), "test").Single().Address == "/maestro_pong",
+                "bridge answers ping after partial restore");
+            partial.Remove("gex-1");
+            Check(recovery.Activate("gex-1").Name == "First", "saved device can be retried without restarting");
+            var firstJoystick = partial.Devices().Single(d => d.Id == "gex-1");
+            recovery.DeleteMatching(GexDeviceIdentity.VendorId, GexDeviceIdentity.JoystickPidBase + 1);
+            Check(recovery.Definitions().Count == 2 && partial.Devices().Single().Id == "persist",
+                "filtered deletion preserves unrelated active and inactive definitions");
+            partial.CreateCustom("extra", "Unlisted", 1, 1, 0, 5, 6);
+            Check(recoveringRouter.Handle(new OscMessage("/maestro_delete_all", 2), "test").Single().Address == "/maestro_ok" &&
+                partial.Devices().Count == 0 && recovery.Definitions().Count == 0, "delete all clears unlisted and inactive devices");
+            using var empty = new MockBackend();
+            var reloaded = new DefinitionCatalog(empty, 8, file);
+            reloaded.Restore();
+            Check(reloaded.Definitions().Count == 0 && empty.Devices().Count == 0, "deleted devices stay deleted on restart");
+            var replacement = reloaded.DefineAndActivate(new("gex-1", "custom", "custom-gex-1", "First", 64, 6, 0));
+            Check(replacement.IdentityKey == firstJoystick.IdentityKey && empty.Capabilities("gex-1").AddressableButtons == 64,
+                "same key can be reused with a new layout");
         }
         finally { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true); }
         Console.WriteLine($"PASS: {checks} protocol/router/report checks (mock backend; no HID hardware tested)");

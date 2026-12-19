@@ -9,7 +9,7 @@ The default installation folder is `C:\GremlinEx\GEXMaestroBridge`. Run these ex
 **PowerShell:**
 
 ```powershell
-# Register once, then start using the configured listen IP and default ports 8010/8011.
+# Register once, then start using the configured listen IP and ports.
 .\GEXMaestroBridgeService.exe --install
 .\GEXMaestroBridgeService.exe --start
 
@@ -24,7 +24,7 @@ Get-Service GEXMaestroBridgeService
 **Command Prompt:**
 
 ```cmd
-rem Register once, then start using the configured listen IP and default ports 8010/8011.
+rem Register once, then start using the configured listen IP and ports.
 GEXMaestroBridgeService.exe /install
 GEXMaestroBridgeService.exe /start
 
@@ -220,6 +220,7 @@ Built-in switches accept `--`, `-`, or `/` prefixes and are case-insensitive. Fo
 | `--uninstall` | Stop the service if necessary and remove its registration. Leaves application files and saved device definitions in place. |
 | `--start` | Request startup of the registered Windows service. |
 | `--stop` | Stop the registered Windows service if running. |
+| `--restart` | Stop and start the registered service to release retained identities. All bridge devices disconnect temporarily. Enabled definitions reload at startup. |
 
 Runtime syntax:
 
@@ -267,7 +268,7 @@ Ports must be different integers from 1 through 65535. Supplying only a receive 
 
 The bridge reads the required `appsettings.json` beside its executable, then applies `MAESTRO_` environment variables and command-line configuration overrides. Use `--Osc:Setting value` or `--Osc:Setting=value` for these overrides.
 
-**Current startup behavior:** an invocation with no arguments explicitly selects ports 8010/8011, overriding port values in `appsettings.json` or the environment. Pass explicit port arguments when you need different ports. With other runtime arguments, configured ports are used unless overridden; a receive-only override at a higher configuration priority also selects receive port + 1 for replies.
+With no arguments, the bridge reads the configured ports from `appsettings.json` and the environment. The defaults are 8010 and 8011. A higher-priority receive-only override selects the receive port plus one for replies.
 
 ### Changing service configruation using appsettings.json
 
@@ -335,21 +336,31 @@ This example assumes the bridge computer owns `192.168.1.20` and GremlinEx runs 
 }
 ```
 
-To use the file's IP and port settings in a console session, launch with a non-port option so the current no-argument port defaults do not override the file:
+To use the file's IP and port settings in a console session, launch without arguments.
 
 **PowerShell:**
 
 ```powershell
-.\GEXMaestroBridgeService.exe --Logging:LogLevel:Default Information
+.\GEXMaestroBridgeService.exe
 ```
 
 **Command Prompt:**
 
 ```cmd
-GEXMaestroBridgeService.exe --Logging:LogLevel:Default Information
+GEXMaestroBridgeService.exe
 ```
 
-For service mode, use the service configuration examples in the first section to set the startup command to `"C:\GremlinEx\GEXMaestroBridge\GEXMaestroBridgeService.exe" --Logging:LogLevel:Default Information`. Remove any startup IP/port overrides when the JSON file should control those settings. The non-port logging option makes this invocation use the configured ports. Restart the service after saving the file or changing the startup command.
+For service mode, remove startup IP and port overrides when the JSON file should control those settings. Restart the service after saving the file or changing the startup command.
+
+### Collect Windows service logs
+
+Open **Event Viewer → Windows Logs → Application** and filter by source `GEXMaestroBridgeService`. The startup entry shows the listening address and reply port. Individual OSC commands appear only in interactive console mode. To export the latest 100 service events to the desktop, run PowerShell.
+
+```powershell
+Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='GEXMaestroBridgeService'} -MaxEvents 100 |
+    Format-List TimeCreated, LevelDisplayName, Message |
+    Out-File (Join-Path ([Environment]::GetFolderPath('Desktop')) 'MaestroBridge.txt') -Width 300 -Encoding utf8
+```
 
 ### Configuration options
 

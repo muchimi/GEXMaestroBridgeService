@@ -93,7 +93,10 @@ public sealed class OscWorker(IMaestroBackend backend, OscOptions options, ILogg
                 options.Mock ? "devices.mock.json" : "devices.json");
         backend.Initialize(options.InstallDriverOnStart);
         var catalog = new DefinitionCatalog(backend, options.MaxDevices, definitionsPath);
-        catalog.Restore();
+        catalog.Restore((device, error) => logger.LogError(error,
+            "Could not restore {DeviceId} ({DeviceName}, VID {VendorId:X4}, PID {ProductId:X4}). " +
+            "The definition remains enabled. Retry /maestro_activate after resolving the device error.",
+            device.Id, device.Name, device.VendorId, device.ProductId));
         if (!options.Mock)
         {
             string request = Path.Combine(AppContext.BaseDirectory, "gex-rail.install");
@@ -109,7 +112,7 @@ public sealed class OscWorker(IMaestroBackend backend, OscOptions options, ILogg
         }
         using var gaze = options.TobiiGazeEnabled ? TobiiGaze.Open(options.TobiiSdkDirectory, logger) : null;
         var router = new CommandRouter(backend, options.MaxDevices, SystemDevices.Enumerate, catalog, () => gaze?.Read(),
-            traceCommands: !options.Mock || localRouter is null);
+            traceCommands: !options.Mock || localRouter is null, logger: logger);
         localRouter?.TrySetResult(router);
         var localAddresses = System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces()
             .SelectMany(adapter => adapter.GetIPProperties().UnicastAddresses)

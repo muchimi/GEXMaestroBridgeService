@@ -43,7 +43,7 @@ namespace GEXMaestroBridgeService;
 /// <param name="definitions">holds Maestro device definitions</param>
 public sealed class CommandRouter(IMaestroBackend backend, int maxDevices,
     Func<IReadOnlyList<object>> systemInventory, DefinitionCatalog? definitions = null,
-    Func<(double X, double Y)?>? readGaze = null, bool traceCommands = true)
+    Func<(double X, double Y)?>? readGaze = null, bool traceCommands = true, ILogger? logger = null)
 {
     public const string RailCabFeedbackCommand = "/maestro_rail_feedback";
     public const string GazeCommand = "/maestro_tobii_gaze";
@@ -128,14 +128,43 @@ public sealed class CommandRouter(IMaestroBackend backend, int maxDevices,
             return previous.Fingerprint == fingerprint ? previous.Replies
                 : [Error(id, command.Address, "request_id_conflict", "Request ID was already used for a different command")];
         OscMessage[] replies;
+#if !MOCK_ONLY
+        // Dispatch is serialized. Include the diagnostic in the same replay cache
+        // entry while preserving the original result and catalog recovery semantics.
+        var hid = backend as HidMaestroBackend;
+        if (hid is not null && command.Address is "/maestro_remove" or "/maestro_delete" or "/maestro_delete_all"
+            or "/maestro_create" or "/maestro_create_custom" or "/maestro_create_gamepad" or "/maestro_activate"
+            or "/maestro_recreate" or "/maestro_rename")
+            hid.VetoProbe = new RemovalVeto();
+#endif
         try { replies = Dispatch(command, id).ToArray(); }
         catch (Exception ex)
         {
-            string code = ex switch { ArgumentException => "bad_arguments", KeyNotFoundException => "not_found",
+            if (command.Address is "/maestro_create" or "/maestro_create_custom" or "/maestro_create_gamepad" or "/maestro_activate" or "/maestro_recreate" or "/maestro_rename")
+                logger?.LogError(ex, "Failed {Command} for device {DeviceId}", command.Address, command.Arguments.ElementAtOrDefault(1));
+            string code = ex switch {
+                RetainedIdentityException => "identity_retained",
+#if !MOCK_ONLY
+                HIDMaestro.HMResourceInUseException held when held.OwnerProcessId == Environment.ProcessId &&
+                    held.Resource.StartsWith("identity key '", StringComparison.Ordinal) => "identity_retained",
+#endif
+                ArgumentException => "bad_arguments", KeyNotFoundException => "not_found",
                 InvalidOperationException => "invalid_operation", _ => "backend_error" };
             // Do not return stack traces over the network.
             replies = [Error(id, command.Address, code, ex.Message.Length > 1500 ? ex.Message[..1500] : ex.Message)];
         }
+#if !MOCK_ONLY
+        if (hid?.VetoProbe is { } probe)
+        {
+            hid.VetoProbe = null;
+            bool failed = replies.Any(r => r.Address == "/maestro_error");
+            if ((failed || probe.AttemptedRemoval) && probe.Read(failed, logger) is string blockers)
+            {
+                logger?.LogWarning("Windows vetoed removal during {Command}: {Blockers}", command.Address, blockers);
+                replies = [.. RemovalVeto.Notifications(id, command.Address, blockers), .. replies];
+            }
+        }
+#endif
         if (_cache.Count >= 2048) _cache.Remove(_cache.MinBy(p => p.Value.Created).Key);
         _cache[key] = new(fingerprint, now, replies);
         return replies;
@@ -219,11 +248,14 @@ public sealed class CommandRouter(IMaestroBackend backend, int maxDevices,
                     return [new("/maestro_created", id, ToJson(createdGamepad))];
                 }
 
+            case "/maestro_recreate":
             case "/maestro_activate":
                 Count(m, 2);
                 {
                     string activateId = Text(m, 1);
-                    var activated = _definitions.Activate(activateId);
+                    bool recreate = m.Address == "/maestro_recreate";
+                    if (recreate) _gamepadCache.Remove(activateId);
+                    var activated = recreate ? _definitions.Recreate(activateId) : _definitions.Activate(activateId);
                     _gamepadCache[activateId] = activated.ProfileId.Equals("xbox-360-wireless", StringComparison.OrdinalIgnoreCase) ||
                         activated.Type.Equals("gamepad", StringComparison.OrdinalIgnoreCase);
                     return [new("/maestro_created", id, ToJson(activated))];
@@ -237,13 +269,18 @@ public sealed class CommandRouter(IMaestroBackend backend, int maxDevices,
                     return [new("/maestro_ok", id, m.Address, removeId)];
                 }
             case "/maestro_delete_all":
+                if (m.Arguments.Length == 1)
+                {
+                    _gamepadCache.Clear();
+                    _definitions.DeleteAll();
+                    return [new("/maestro_ok", id, m.Address)];
+                }
                 Count(m, 3);
                 {
                     int vendorId = Integer(m, 1);
                     int productId = Integer(m, 2);
-                    if (!_definitions.DeleteAll(vendorId, productId))
-                        throw new InvalidOperationException("DeleteAll failed to remove one or more active devices");
                     _gamepadCache.Clear();
+                    _definitions.DeleteMatching(vendorId, productId);
                     return [new("/maestro_ok", id, m.Address, vendorId, productId)];
                 }
             case "/maestro_rename":
@@ -258,9 +295,9 @@ public sealed class CommandRouter(IMaestroBackend backend, int maxDevices,
                 Count(m, 2);
                 {
                     string deleteId = Text(m, 1);
+                    _gamepadCache.Remove(deleteId);
                     if (!_definitions.Delete(deleteId))
                         throw new InvalidOperationException("Delete failed to remove the active device");
-                    _gamepadCache.Remove(deleteId);
                     return [new("/maestro_ok", id, m.Address, deleteId)];
                 }
             case "/maestro_capabilities":

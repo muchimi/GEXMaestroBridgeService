@@ -30,7 +30,7 @@ using HIDMaestro;
 
 namespace GEXMaestroBridgeService;
 
-public sealed class HidMaestroBackend : IMaestroBackend
+public sealed class HidMaestroBackend(ILogger<HidMaestroBackend>? logger = null) : IMaestroBackend
 {
     private sealed class Device(string id, HMController controller, HMProfile profile, string kind = "profile", string? usedProfileName = null)
     {
@@ -45,8 +45,10 @@ public sealed class HidMaestroBackend : IMaestroBackend
         public CustomJoystick? Custom;
         public RailCab? RailCab;
     }
-    private readonly HMContext _context = new();
+    private HMContext _context = new();
+    internal RemovalVeto? VetoProbe { get; set; }
     private readonly Dictionary<string, Device> _devices = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, HashSet<string>> _identityTokens = new(StringComparer.Ordinal);
 
     public void Initialize(bool installDriver)
     {
@@ -102,6 +104,54 @@ public sealed class HidMaestroBackend : IMaestroBackend
         return builder.Build();
     }
 
+    private HMController CreateController(string id, HMProfile profile, bool custom = false)
+    {
+        return GexDeviceIdentity.CreateWithIdentity(id, custom, profile.Id == RailCab.ProfileId,
+            key =>
+            {
+                // An interrupted create may leave a controller outside the catalog.
+                // Only dispose the exact untracked controller from our own context.
+                foreach (var orphan in _context.ActiveControllers)
+                    if (orphan.IdentityKey == key && !_devices.Values.Any(d => d.Controller == orphan))
+                    {
+                        VetoProbe?.Track(id, GexDeviceIdentity.InstanceToken(key));
+                        orphan.Dispose();
+                    }
+                VetoProbe?.Track(id, GexDeviceIdentity.InstanceToken(key), removing: false);
+                var controller = _context.CreateController(profile, key);
+                RememberIdentity(id, key);
+                return controller;
+            },
+            (error, key) =>
+            {
+                if (error is not HMResourceInUseException held || held.OwnerProcessId != Environment.ProcessId ||
+                    held.Resource != $"identity key '{key}'" ||
+                    _context.ActiveControllers.Any(controller => controller.IdentityKey == key)) return false;
+                VetoProbe?.Track(id, GexDeviceIdentity.InstanceToken(key));
+                RememberIdentity(id, key);
+                return true;
+            }, profile.Id, (key, error) =>
+            {
+                VetoProbe?.Track(id, GexDeviceIdentity.InstanceToken(key));
+                RememberIdentity(id, key);
+                using var user = System.Security.Principal.WindowsIdentity.GetCurrent();
+                bool elevated = new System.Security.Principal.WindowsPrincipal(user)
+                    .IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
+                logger?.LogWarning(error,
+                    "Windows device registration failed for {DeviceId}, instance {Token}, VID {Vid:X4}, PID {Pid:X4}, elevated={Elevated}",
+                    id, GexDeviceIdentity.InstanceToken(key), profile.VendorId, profile.ProductId, elevated);
+                if (!elevated)
+                    throw new InvalidOperationException(
+                        $"Windows could not register {id}. Start the GEX Maestro Bridge as administrator or use its Windows service.", error);
+            });
+    }
+
+    private void RememberIdentity(string id, string key)
+    {
+        if (!_identityTokens.TryGetValue(id, out var tokens)) _identityTokens[id] = tokens = new();
+        tokens.Add(GexDeviceIdentity.InstanceToken(key));
+    }
+
     public DeviceInfo Create(string id, string profileId, string? name = null)
     {
         BackendValidation.DeviceId(id);
@@ -116,7 +166,7 @@ public sealed class HidMaestroBackend : IMaestroBackend
             throw new ArgumentException("This bridge supports controller profiles, not keyboard/mouse reports");
         profile = PrepareProfile(profile, id, name);
         // Namespace keys to avoid colliding with another HIDMaestro consumer's identities.
-        var controller = _context.CreateController(profile, GexDeviceIdentity.KeyFor(id));
+        var controller = CreateController(id, profile);
         try
         {
             string usedProfileName = _context.GetProfile(profile.Id)?.Name ?? profile.Name;
@@ -143,7 +193,7 @@ public sealed class HidMaestroBackend : IMaestroBackend
     {
         var profile = RailCabProfile(name);
         var cab = new RailCab();
-        var controller = _context.CreateController(profile, GexDeviceIdentity.KeyFor(id));
+        var controller = CreateController(id, profile);
         try
         {
             controller.OutputReceived += (_, packet) =>
@@ -176,7 +226,7 @@ public sealed class HidMaestroBackend : IMaestroBackend
             .Vid((ushort)vendorId).Pid((ushort)productId).ProductString(name).ManufacturerString("GEX")
             .DeviceDescription(name).Type("joystick").Connection("usb").Descriptor(custom.Descriptor()).InputReportSize(custom.ReportSize)
             .DeviceModel("none").XInput("{}").Build();
-        var controller = _context.CreateController(profile, GexDeviceIdentity.KeyFor(id, custom: true));
+        var controller = CreateController(id, profile, custom: true);
         try
         {
             controller.SubmitRawReport(custom.Report());
@@ -218,8 +268,73 @@ public sealed class HidMaestroBackend : IMaestroBackend
     public void Remove(string id)
     {
         var d = Get(id);
+        VetoProbe?.Track(id, GexDeviceIdentity.InstanceToken(d.Controller.IdentityKey));
         d.Controller.Dispose();
         _devices.Remove(id);
+    }
+
+    public void RemoveAll()
+    {
+        // Dispose the entire controller context, including any controller missing
+        // from our dictionary. The local keyboard/mouse pipe owns a separate context.
+        var next = new HMContext();
+        try { next.LoadDefaultProfiles(); }
+        catch { next.Dispose(); throw; }
+        var previous = _context;
+        foreach (var (id, tokens) in _identityTokens)
+            foreach (var token in tokens) VetoProbe?.Track(id, token);
+        _context = next;
+        _devices.Clear();
+        previous.Dispose();
+        _identityTokens.Clear();
+        CheckReleased(null);
+    }
+
+    public void VerifyDeleted(string id)
+    {
+        if (!_identityTokens.Remove(id, out var tokens)) return;
+        foreach (var token in tokens) VetoProbe?.Track(id, token);
+        foreach (var controller in _context.ActiveControllers)
+            if (tokens.Contains(GexDeviceIdentity.InstanceToken(controller.IdentityKey))) controller.Dispose();
+        CheckReleased(tokens);
+    }
+
+    private static void CheckReleased(HashSet<string>? tokens)
+    {
+        try
+        {
+            if (OwnedTokens().Any(token => tokens is null || tokens.Contains(token)))
+                throw new RetainedIdentityException();
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            // A diagnostic read failure must never resurrect deleted definitions.
+            throw new RetainedIdentityException("Could not verify identity release after deletion. Restart the bridge on the host.", e);
+        }
+    }
+
+    private static IEnumerable<string> OwnedTokens()
+    {
+        // HIDMaestro 2.1 can retain a lease after Dispose when Windows vetoes removal.
+        // Inspect only our own record. Never edit SDK records or remove other programs' devices.
+        using var owners = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SOFTWARE\HIDMaestroOwners");
+        if (owners is null) yield break;
+        using var process = System.Diagnostics.Process.GetCurrentProcess();
+        long started = process.StartTime.ToFileTimeUtc();
+        foreach (string name in owners.GetSubKeyNames())
+        {
+            using var owner = owners.OpenSubKey(name);
+            if (owner?.GetValue("Pid") is not int pid || pid != Environment.ProcessId ||
+                owner.GetValue("StartTime") is not long start || start != started) continue;
+            using var controllers = owner.OpenSubKey("Controllers");
+            if (controllers is null) continue;
+            foreach (string token in controllers.GetSubKeyNames())
+            {
+                if (token == GexDeviceIdentity.InstanceToken("GEX:local-hid:gex-kbd") ||
+                    token == GexDeviceIdentity.InstanceToken("GEX:local-hid:gex-mouse")) continue;
+                yield return token;
+            }
+        }
     }
     public void Button(string id, object selector, bool pressed)
     {

@@ -25,6 +25,69 @@ public static class GexDeviceIdentityTests
         }
         Check(GexDeviceIdentity.KeyFor("another-client", true) == "GEX:another-client", "other custom identities unchanged");
         Check(GexDeviceIdentity.KeyFor("gex-gp-1") == "MaestroOscService:gex-gp-1", "gamepad identity namespace unchanged");
+        const string nodeFailure = "DeviceNodeCreator.CreateDeviceNode failed for profile 'gex-gex-1' at index 0.";
+        var nodeKeys = new List<string>();
+        string newKey = GexDeviceIdentity.CreateWithIdentity("gex-1", true, false, key =>
+        {
+            nodeKeys.Add(key);
+            if (nodeKeys.Count == 1) throw new InvalidOperationException(nodeFailure);
+            return key;
+        }, (_, _) => false, "gex-gex-1");
+        Check(nodeKeys.Count == 2 && nodeKeys[0] == "GEX:ordered-joystick:v1:01:142" &&
+            newKey != nodeKeys[0] && GexDeviceIdentity.InstanceToken(newKey).StartsWith("HM_10"),
+            "0.1.11 device-node failure retries with a different instance in the same slot range");
+        foreach (string failure in new[] { nodeFailure, nodeFailure.Replace("gex-gex-1", "other"), "Driver unavailable" })
+        {
+            int attempts = 0;
+            try
+            {
+                GexDeviceIdentity.CreateWithIdentity<string>("gex-1", true, false,
+                    key => { attempts++; throw new InvalidOperationException(failure); }, (_, _) => false, "gex-gex-1");
+                throw new Exception("unexpected registration success");
+            }
+            catch (InvalidOperationException error)
+            {
+                Check(failure == nodeFailure ? attempts == 2 && error.InnerException?.Message == failure
+                    : attempts == 1 && error.Message == failure, "bounded registration recovery for " + failure);
+            }
+        }
+        int mixedAttempts = 0;
+        GexDeviceIdentity.CreateWithIdentity("gex-1", true, false, key => ++mixedAttempts switch
+        {
+            1 => throw new InvalidOperationException("retained"),
+            2 => throw new InvalidOperationException(nodeFailure),
+            _ => key
+        }, (e, _) => e.Message == "retained", "gex-gex-1");
+        Check(mixedAttempts == 3, "registration retry also works after a retained lease");
+        foreach (string id in new[] { "gex-1", "gex-17", "gex-256", "gex-gp-1", "gex-rail", "cab" })
+        {
+            var tried = new List<string>();
+            string recovered = GexDeviceIdentity.CreateWithIdentity<string>(id, false, id == "cab", key =>
+            {
+                tried.Add(key);
+                if (tried.Count < 3) throw new InvalidOperationException(key);
+                return key;
+            }, (error, key) => error.Message == key);
+            Check(tried.Distinct().Count() == 3 && tried[0] == GexDeviceIdentity.KeyFor(id),
+                "retained keys are replaced for " + id);
+            if (GexDeviceIdentity.JoystickNumber(id) is int n)
+            {
+                int length = n <= 16 ? 5 : 6;
+                Check(GexDeviceIdentity.InstanceToken(recovered)[..length] == GexDeviceIdentity.InstanceToken(tried[0])[..length],
+                    "replacement retains joystick sort range for " + id);
+            }
+        }
+        foreach (string id in new[] { "other-client", "gex-1" })
+        {
+            int calls = 0;
+            try
+            {
+                GexDeviceIdentity.CreateWithIdentity<string>(id, true, false,
+                    key => { calls++; throw new InvalidOperationException(key); }, (_, _) => id == "other-client");
+            }
+            catch (InvalidOperationException) { }
+            Check(calls == 1, "unmanaged IDs and unrelated failures never rotate keys");
+        }
         Check(GexDeviceIdentity.JoystickNumber("gex-0") is null && GexDeviceIdentity.JoystickNumber("gex-257") is null &&
               GexDeviceIdentity.JoystickNumber("gex-01") is null, "only canonical joystick IDs 1..256 are ordered");
 

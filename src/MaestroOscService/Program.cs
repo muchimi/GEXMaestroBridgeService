@@ -84,10 +84,11 @@ if (HasSwitch(args, "uninstall"))
     }
     return;
 }
-if (HasSwitch(args, "start"))
+if (HasSwitch(args, "start") || HasSwitch(args, "restart"))
 {
     try
     {
+        if (HasSwitch(args, "restart")) TryStopService(ServiceName);
         RunSc($"start {ServiceName}");
         Console.WriteLine($"Service '{ServiceName}' start requested.");
     }
@@ -158,13 +159,13 @@ catch (ArgumentException ex)
     return;
 }
 builder.Services.AddSingleton(options);
-builder.Services.AddSingleton<IMaestroBackend>(_ =>
+builder.Services.AddSingleton<IMaestroBackend>(services =>
 {
     if (options.Mock) return new MockBackend();
 #if MOCK_ONLY
     throw new InvalidOperationException("This build has no HIDMaestro SDK. Use --mock or rebuild with the real DLL.");
 #else
-    return new HidMaestroBackend();
+    return new HidMaestroBackend(services.GetRequiredService<ILogger<HidMaestroBackend>>());
 #endif
 });
 builder.Services.AddHostedService<OscWorker>();

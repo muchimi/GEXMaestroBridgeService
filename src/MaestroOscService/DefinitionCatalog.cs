@@ -30,6 +30,10 @@ using System.Text.Json;
 
 namespace GEXMaestroBridgeService;
 
+public sealed class RetainedIdentityException(
+    string message = "HIDMaestro still holds a deleted device identity. Close apps using the devices and restart the bridge on the host.",
+    Exception? inner = null) : InvalidOperationException(message, inner);
+
 public sealed record DeviceDefinition(string Id, string Kind, string ProfileId, string Name,
     int Buttons = 0, int Axes = 0, int Hats = 0, int VendorId = 0x001, int ProductId = 0x001, bool Enabled = true);
 
@@ -41,7 +45,7 @@ public sealed class DefinitionCatalog(IMaestroBackend backend, int maxDevices, s
     public IReadOnlyList<DeviceDefinition> Definitions() => _items.Values
         .OrderBy(d => GexDeviceIdentity.SortOrder(d.Id)).ThenBy(d => d.Id, StringComparer.Ordinal).ToArray();
 
-    public void Restore()
+    public void Restore(Action<DeviceDefinition, InvalidOperationException>? onActivationFailure = null)
     {
         if (path is null || !File.Exists(path)) return;
         var rows = JsonSerializer.Deserialize<DeviceDefinition[]>(File.ReadAllText(path), Json)
@@ -57,7 +61,15 @@ public sealed class DefinitionCatalog(IMaestroBackend backend, int maxDevices, s
         if (loaded.Values.Count(d => d.Enabled) > maxDevices) throw new InvalidDataException("Saved enabled devices exceed MaxDevices");
         _items = loaded;
         if (!rows.SequenceEqual(Definitions())) Save(loaded.Values);
-        foreach (var row in Definitions().Where(d => d.Enabled)) ActivateBackend(row);
+        foreach (var row in Definitions().Where(d => d.Enabled))
+        {
+            try { ActivateBackend(row); }
+            catch (InvalidOperationException error) when (onActivationFailure is not null)
+            {
+                // Keep the saved definition enabled for a manual retry or the next startup.
+                onActivationFailure(row, error);
+            }
+        }
     }
     public DeviceInfo DefineAndActivate(DeviceDefinition definition, bool overwrite = false)
     {
@@ -102,6 +114,15 @@ public sealed class DefinitionCatalog(IMaestroBackend backend, int maxDevices, s
     {
         var d = Get(id); return DefineAndActivate(d with { Enabled = true });
     }
+
+    public DeviceInfo Recreate(string id)
+    {
+        // Keep the saved definition intact even if Windows refuses the new controller.
+        var definition = Get(id);
+        Limit(id);
+        if (backend.Devices().Any(device => device.Id == id)) backend.Remove(id);
+        return definition.Enabled ? ActivateBackend(definition) : Activate(id);
+    }
     public void Deactivate(string id)
     // deactivate a device definition; if it is active, remove it from the backend. If the backend removal fails, restore the prior state.
     {
@@ -113,24 +134,36 @@ public sealed class DefinitionCatalog(IMaestroBackend backend, int maxDevices, s
     }
 
 
-    public bool DeleteAll(int vendor_id, int product_id)
-    // remove all definitions for a given vendor and product and deactivate all devices; if any backend removal fails, restore the prior state
+    public void DeleteAll()
     {
-
-        var defs = _items.Values.ToArray();
+        var previous = Definitions();
         Save(Array.Empty<DeviceDefinition>());
-        try { foreach (var d in defs) if (backend.Devices().Any(x => x.Id == d.Id && d.VendorId == (ushort)vendor_id && d.ProductId == (ushort)product_id)) backend.Remove(d.Id); }
-        catch { Save(defs);
-            return false; }
-        return true;
-    }  
+        try { backend.RemoveAll(); }
+        // A restart must not restore devices the user just deleted.
+        catch (RetainedIdentityException) { throw; }
+        catch { Save(previous); throw; }
+        finally { GexDeviceIdentity.ForgetAll(); }
+    }
+
+    public void DeleteMatching(int vendorId, int productId)
+    {
+        foreach (var d in Definitions().Where(d => d.VendorId == vendorId && d.ProductId == productId))
+            if (!Delete(d.Id)) throw new InvalidOperationException("Could not delete " + d.Id);
+    }
 
     public bool Delete(string id)
     {
-        var d = Get(id);
-        Save(_items.Values.Where(x => x.Id != id));
-        try { if (backend.Devices().Any(x => x.Id == id)) backend.Remove(id); }
-        catch { Save(_items.Values.Append(d)); return false; }
+        bool active = backend.Devices().Any(device => device.Id == id);
+        if (_items.TryGetValue(id, out var saved))
+        {
+            Save(_items.Values.Where(x => x.Id != id));
+            try { if (active) backend.Remove(id); }
+            catch { Save(_items.Values.Append(saved)); return false; }
+        }
+        else if (active) backend.Remove(id);
+        else throw new KeyNotFoundException("Unknown definition: " + id);
+        GexDeviceIdentity.Forget(id);
+        backend.VerifyDeleted(id);
         return true;
     }
     public DeviceDefinition Rename(string id, string name)

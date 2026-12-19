@@ -53,6 +53,8 @@ public interface IMaestroBackend : IDisposable
 
     void GamepadAxis(string id, string role, float value);
     void Remove(string id);
+    void RemoveAll();
+    void VerifyDeleted(string id) { }
     ProfileInfo Capabilities(string id);
     StateInfo State(string id);
     void Button(string id, object selector, bool pressed);
@@ -191,6 +193,7 @@ public sealed class MockBackend : IMaestroBackend
         Axis(id, axis, value);
     }
     public void Remove(string id) { Get(id); _devices.Remove(id); }
+    public void RemoveAll() => _devices.Clear();
     public ProfileInfo Capabilities(string id)
     {
         var d = Get(id);

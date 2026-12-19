@@ -134,6 +134,7 @@ Switch prefix can be `--`, `-`, or `/`.
 - `install` - install Windows service
 - `uninstall` - stop (if running) and remove Windows service
 - `start` - start Windows service
+- `restart` - restart the Windows service to release retained identities and reload enabled devices
 - `stop` - stop Windows service if running
 - `mock` - run in mock backend mode (no HID hardware creation)
 
@@ -297,7 +298,10 @@ Management requests use a nonnegative OSC int32 `requestId` first. This is separ
 | `/maestro_create_custom` | requestId, deviceId, displayName, buttons, axes, hats | `/maestro_created` requestId, device JSON |
 | `/maestro_rename` | requestId, deviceId, newDisplayName | `/maestro_renamed` requestId, updated definition JSON |
 | `/maestro_remove` | requestId, deviceId | Deactivate, keep definition; `/maestro_ok` |
-| `/maestro_activate` | requestId, deviceId | Recreate saved device; `/maestro_created` |
+| `/maestro_activate` | requestId, deviceId | Activate a saved device if inactive. Returns `/maestro_created`. |
+| `/maestro_recreate` | requestId, deviceId | Dispose this controller and activate its saved definition with neutral inputs. Enables an inactive device. Returns `/maestro_created`. |
+| `/maestro_delete_all` | requestId | Delete every saved controller and dispose the controller context, including unlisted devices. Returns `/maestro_ok`. If Windows blocks release, `identity_retained` means the definitions are gone. Close apps using the devices and run `GEXMaestroBridgeService.exe --restart` as administrator on the host, or relaunch the console bridge. |
+| `/maestro_delete_all` | requestId, vendorId, productId | Legacy filtered form. Delete only definitions matching both values. |
 | `/maestro_delete` | requestId, deviceId | Remove active hardware and saved definition; `/maestro_ok` |
 | `/maestro_capabilities` | requestId, deviceId | `/maestro_capabilities_result` requestId, deviceId, JSON |
 | `/maestro_state` | requestId, deviceId | `/maestro_state_result` requestId, deviceId, JSON |
@@ -333,6 +337,8 @@ Lists are paged, default offset 0 and limit 100 (maximum 200). Each row is a sep
 Reassemble by requestId/index; packets may arrive out of order and a completion packet may arrive before rows. If rows are missing, retry the identical request from the same socket within the replay window. For a later page, use a new request ID. Inventory can change between pages; there is no snapshot across different requests.
 
 Errors are `/maestro_error` with `[requestId, originalAddress, errorCode, description]`. For control messages and malformed packets requestId is -1. Unknown addresses, wrong types, invalid ranges, unknown devices and backend errors are reported without a stack trace.
+
+When Windows logs a matching Kernel-PnP event 225 during a device change, the bridge sends one or more `/maestro_veto` messages with `[requestId, originalAddress, blockers]` before the normal reply. Each line identifies a device, executable path and PID on the bridge host. The bridge translates Windows device paths to drive letters when possible and omits command-line arguments. GEX collects these lines into a warning with a **Copy error** button. Continue waiting for the normal result because the SDK can recover with a replacement identity. Identification depends on access to the System log and timely event delivery.
 
 ### gex-rail virtual cab
 
@@ -372,7 +378,11 @@ The failover mapping remains `vJoy N -> gex-N`, regardless of the Windows enumer
 
 For GEX gamepads, GremlinEx correlates HID and XUSB interfaces by the SDK's Windows container or instance identity and publishes one device row. Native input keeps its DirectInput layout; output selectors retain the bridge's addressable axes/buttons. Unselected local gamepads are also reconciled as native inputs. Saved generated gamepad labels are repaired to match their service IDs (`gex-gp-2` cannot inherit a duplicated `gex-gp-1` label); custom labels and gamepad instance keys are preserved.
 
-**Upgrade:** these ordered keys replace the old keys for managed GEX joysticks. Rebuild and restart the bridge to recreate existing controllers with their new instance paths. Windows GUIDs, game bindings, and HIDHide rules tied to the old paths may need to be updated. Subsequent restarts keep the new keys stable. Use the updated bridge and GremlinEx together; older bridges do not supply the identity metadata needed for HID order verification.
+Deleting a controller disposes it and clears its cached identity. If Windows vetoes removal, HIDMaestro can hold a key until the bridge process exits. The bridge reports `identity_retained` after deletion in that case. Close applications using the device and restart the bridge to finish releasing it. The deleted definition stays deleted.
+
+If the same bridge process still holds the original key with no live controller, GEX joysticks, gamepads and rail cabs can use a temporary replacement key. The service ID, display name and USB IDs stay the same. Windows can assign a different device instance, which can affect game bindings and HIDHide rules. The bridge tries the original key again on the next creation or restart.
+
+Starting with 0.1.12, an elevated bridge also tries one alternative instance if HIDMaestro reports that Windows could not create the device node. A stale instance is one possible cause. If registration still fails, look up the logged instance token and timestamp in `%SystemRoot%\INF\setupapi.dev.log`. For more detail, stop the service and run the bridge from an elevated PowerShell window in its installation folder with `$env:HIDMAESTRO_DIAG = '1'` set before launch. Reproduce once and inspect `$env:TEMP\HIDMaestro\teardown_diag.log`. Stop the console bridge before starting the service again.
 
 ## How the full joystick layout works
 
