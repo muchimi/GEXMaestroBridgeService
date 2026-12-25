@@ -78,11 +78,18 @@ public sealed class CustomJoystick
         }
         if (HatCount > 0)
         {
-            d.AddRange([0x05,0x01]);
-            for (int i = 0; i < HatCount; i++) d.AddRange([0x09,0x39]);
-            // Eight directions; 255 is outside LogicalMax and is therefore the null state.
-            d.AddRange([0x15,0x00, 0x25,0x07, 0x35,0x00, 0x46,0x3B,0x01, 0x65,0x14,
-                0x75,0x08, 0x95,(byte)HatCount, 0x81,0x42, 0x65,0x00]);
+            // Windows looks up a value by usage page, link collection and usage.
+            // Repeating Hat Switch in one collection makes every lookup read the same hat.
+            // Keep the original single-hat layout and one byte per direction (255 = null).
+            d.AddRange([0x05,0x01, 0x15,0x00, 0x25,0x07, 0x35,0x00, 0x46,0x3B,0x01,
+                0x65,0x14, 0x75,0x08, 0x95,0x01]);
+            for (int i = 0; i < HatCount; i++)
+            {
+                if (HatCount > 1) d.AddRange([0x09,0x39, 0xA1,0x02]); // Logical collection
+                d.AddRange([0x09,0x39, 0x81,0x42]); // Hat Switch, variable with null state
+                if (HatCount > 1) d.Add(0xC0);
+            }
+            d.AddRange([0x65,0x00]);
         }
         d.Add(0xC0);
         return d.ToArray();

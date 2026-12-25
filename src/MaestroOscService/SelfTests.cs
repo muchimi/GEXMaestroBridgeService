@@ -168,6 +168,18 @@ public static class SelfTests
         byte[] frame = raw.Report();
         Check(frame.Length == 36 && frame[15] == 0x80 && frame[30] == 0xFF && frame[31] == 0x7F && frame[32] == 255 && frame[35] == 7,
             "raw report offsets");
+        foreach (int count in new[] { 2, 3, 4 })
+        {
+            var joystick = new CustomJoystick(0, 0, count);
+            byte[] field = [0x09,0x39, 0xA1,0x02, 0x09,0x39, 0x81,0x42, 0xC0];
+            byte[] fields = [0x95,0x01, .. Enumerable.Repeat(field, count).SelectMany(x => x)];
+            Check(joystick.Descriptor().AsSpan().IndexOf(fields) >= 0, $"distinct HID collections for {count} hats");
+        }
+        var pair = new CustomJoystick(9, 2, 2);
+        pair.Hat(1, 1, r => Check(r[6] == 0 && r[7] == 255, "hat 1 alone"));
+        pair.Hat(2, 3, r => Check(r[6] == 0 && r[7] == 2, "both hats held independently"));
+        pair.Hat(1, 0, r => Check(r[6] == 255 && r[7] == 2, "release hat 1 while holding hat 2"));
+        pair.Hat(2, 0, r => Check(r[6] == 255 && r[7] == 255, "both hats centered"));
         bool rollback = false;
         try { raw.Button(1, true, _ => throw new InvalidOperationException("SDK failure")); } catch (InvalidOperationException) { rollback = true; }
         Check(rollback && raw.Report()[0] == 0, "failed SDK submit rolls back state");
